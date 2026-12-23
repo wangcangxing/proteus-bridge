@@ -9,6 +9,9 @@
  *                     read Simulation Log / export SDF netlist / screenshot -> stop -> exit
  *   proteus_build   : compile a design JSON (parts/nets/terminals) into a real
  *                     .pdsprj offline — auto placement + A* routing
+ *   proteus_export_design : reverse-convert an existing .pdsprj back to design
+ *                     JSON offline; on an unsupported sheet returns
+ *                     fallback="image" + fallbackHint (switch to image reading)
  *   proteus_verify  : open a built project in an isolated Proteus, export its
  *                     native SDF netlist and compare connectivity with the design
  *   proteus_design_validate : offline design validation
@@ -24,19 +27,21 @@ import { inspectPdsprjFile } from './pdsprj-bridge.mjs';
 import { autoRun } from './driver.mjs';
 import {
   buildSchematic,
+  exportSchematicDesign,
   libraryPins,
   librarySearch,
   validateDesign,
   verifySchematic,
 } from './schematic.mjs';
 
-export const SERVER_INFO = { name: 'proteus-bridge', version: '0.6.0' };
+export const SERVER_INFO = { name: 'proteus-bridge', version: '0.7.0' };
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const INSTRUCTIONS = [
   'proteus-bridge 驱动本机 Proteus 8.11（E:\\qrs\\software\\Proteus 8 Professional\\BIN\\PDS.EXE）。',
   '画电路：proteus_library 查器件与真实引脚名 → 写设计 JSON（schema proteus811.design.v1）→ proteus_design_validate 校验 → proteus_build 生成 .pdsprj（自动摆放 + 自动布线）→ proteus_verify 用真实 Proteus 导网表按连通性比对。',
+  '读已有工程：先用 proteus_export_design 离线把 .pdsprj 反解为设计 JSON（器件/网络/端子）；若返回 fallback="image"，说明该工程无法离线解码，必须显式改为图片理解（请用户提供 Proteus 原理图截图），不要猜测连接。',
   '看工程/仿真：proteus_inspect 看工程（MCU/时钟/固件/固件工程），proteus_run 跑仿真并取日志/网表/截图，按结果决定下一步。',
-  'proteus_run 与 proteus_verify 只在工程副本上操作、独立隐藏桌面运行，不会碰用户桌面与原始工程；proteus_build/validate/library 完全离线，不启动 Proteus。',
+  'proteus_run 与 proteus_verify 只在工程副本上操作、独立隐藏桌面运行，不会碰用户桌面与原始工程；proteus_build/export_design/validate/library 完全离线，不启动 Proteus。',
 ].join('');
 
 const TOOLS = [
@@ -82,6 +87,18 @@ const TOOLS = [
         exe: { type: 'string', description: '可选：PDS.EXE 路径（用于定位安装目录的 DATA/LIBRARY 与样例模板）' },
       },
       required: ['design'],
+    },
+  },
+  {
+    name: 'proteus_export_design',
+    description: '离线逆向读取已有 .pdsprj 原理图：转成可构建的 design JSON（schema proteus811.design.v1，parts / nets / terminals）并返回 layout 参考（器件坐标/旋转）。不启动 Proteus、不改工程原文件；仅对可完整解码的工程有效。若返回 ok:false + fallback:"image"，表示无法离线读取，必须显式转向图片理解（请用户截图后直接看图分析）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', description: '已有工程路径 (.pdsprj)' },
+        out: { type: 'string', description: '可选：把反解出的设计 JSON 写入该路径（默认只在返回值里返回）' },
+      },
+      required: ['project'],
     },
   },
   {
@@ -216,6 +233,15 @@ export async function callTool(name, args = {}) {
       exe: args.exe || undefined,
     });
   }
+  if (name === 'proteus_export_design') {
+    if (!args || typeof args.project !== 'string' || !args.project) {
+      throw new Error('proteus_export_design 需要参数 project（.pdsprj 路径）');
+    }
+    return exportSchematicDesign({
+      project: args.project,
+      out: args.out || undefined,
+    });
+  }
   if (name === 'proteus_verify') {
     if (!args || typeof args.project !== 'string' || !args.project) {
       throw new Error('proteus_verify 需要参数 project（.pdsprj 路径）');
@@ -304,10 +330,17 @@ export async function handleMessage(msg) {
         result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], isError: false },
       };
     } catch (err) {
+      const extra = {};
+      for (const key of ['code', 'fallback', 'fallbackHint']) {
+        if (err?.[key]) extra[key] = err[key];
+      }
+      const text = Object.keys(extra).length
+        ? JSON.stringify({ ok: false, error: err?.message || String(err), ...extra }, null, 2)
+        : `错误: ${err?.message || String(err)}`;
       return {
         jsonrpc: '2.0',
         id,
-        result: { content: [{ type: 'text', text: `错误: ${err?.message || String(err)}` }], isError: true },
+        result: { content: [{ type: 'text', text }], isError: true },
       };
     }
   }

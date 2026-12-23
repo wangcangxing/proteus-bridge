@@ -21,6 +21,9 @@ node src/cli.mjs auto <file.pdsprj> --firmware app.hex --mcu U1 --seconds 2 --lo
 node src/cli.mjs build design.json -o out.pdsprj [--template in.pdsprj] [--no-label-fallback] [--title T] [--json]
 node src/cli.mjs verify out.pdsprj --design design.json [--json]
 
+# 逆向读取已有工程：.pdsprj → 设计 JSON（离线；读不出来时显式返回 fallback=image）
+node src/cli.mjs export-design in.pdsprj [-o design.json] [--json]
+
 # 写设计前辅助（读本机器件库，不启动 Proteus）
 node src/cli.mjs library search 80C51 [--limit 20]
 node src/cli.mjs library pins BUTTON [--library ACTIVE]
@@ -77,6 +80,14 @@ node src/cli.mjs bind --project legacy.xml --hex app.hex [--dry-run]
 
 > ⚠️ **保留网络名坑**：`GND` / `VCC` / `VDD` / `VSS` / `VEE` 不要用作普通 `label`/`wire` 网络名。实测 Proteus 8.11 的 Netlist Compiler 遇到名为 `GND`/`VCC` 的标签网络时会导出损坏文件（SDF 头缺失）。要接地/接电源请用 `terminals` 的 `power`/`ground`，或把网络改名为 `RET` / `N_GND`。`build` 会对这类网络给出 warning，`verify` 报错时会附带提示。
 
+## 逆向读取工程（export-design）
+
+- 离线把**可完整解码**的 `.pdsprj` 转回 `proteus811.design.v1` 设计 JSON：`parts`（器件/位号/值）、`nets`（连通关系；标签网络保留原名与 `style:"label"`，纯导线网络用 `N1..` 合成名 + `style:"auto"`）、`terminals`（电源/地/端口端子）；0 引脚的未连接引脚只计入 `stats.unconnected_pins`。
+- 同名多库器件（如 RES/CAP 在 `DEVICE` 与 `DEVIEEE` 都有）会自动补 `library`（优先 `DEVICE` 等规范库），反解结果可直接丢给 `design validate` / `build` 重新编译。
+- 返回值：`design`（可直接写文件/构建）、`stats`（parts/nets/terminals/pins/unconnected_pins/native_nets/net_styles）、`layout`（原始坐标/旋转/镜像，仅供参考，不参与重排）与 `warnings`；`-o` 才写设计 JSON，不修改原工程、不启动 Proteus。
+- **读不出来时显式转向图片理解**：解码失败（如 `Overlapping recognized object records`、`Cannot decode the ROOT CDB layout`）退出码 1，stdout/错误 JSON 为 `{ ok:false, code:"PROJECT_UNREADABLE", fallback:"image", fallbackHint:"...请转向图片理解：在 Proteus 中打开工程并截取原理图，把截图粘贴/拖入聊天..." }`；文件不存在则是 `PROJECT_NOT_FOUND`（不指向图片）。
+- 实测覆盖：本编译器/反向兼容工程可逆（RC 2 器件/2 网络；keypad 21 器件/17 网络/5 端子），但 Proteus 自带任意样例（LCD1602、ADC、Timer 等抽测 12/12）当前会被拒绝并走图片回退——它不是通用 `.pdsprj` 反编译器。
+
 ## MCP 服务器
 
 ```json
@@ -102,9 +113,13 @@ node src/cli.mjs bind --project legacy.xml --hex app.hex [--dry-run]
 | `proteus_library { action: "search"\|"pins", query?, device?, library?, limit? }` | 查本机 Proteus 器件库：搜索器件名/库名，或读真实引脚名 |
 | `proteus_design_validate { design }` | 离线校验设计 JSON（未知位号、孤立引脚、一脚多网等） |
 | `proteus_build { design, out?, template?, title?, label_fallback?, exe? }` | 设计 JSON → `.pdsprj`（自动摆放 + 自动布线），返回逐网络报告与坐标 |
+| `proteus_export_design { project, out? }` | 离线逆向读取已有 `.pdsprj` → `design` + `stats` + `layout`；读不出来返回 `ok:false, code:"PROJECT_UNREADABLE", fallback:"image", fallbackHint`（转向图片理解） |
 | `proteus_verify { project, design, template?, workdir?, exe? }` | 真实 Proteus 导网表 → 与设计按连通性比对，返回 `comparison{summary,parts,nets,failures}` |
 
-典型 AI 流程：`proteus_library(search/pins)` 确认器件与引脚 → 写设计 JSON → `proteus_design_validate` → `proteus_build` → `proteus_verify` → 需要仿真的话 `proteus_run(seconds>0, log=true, netlist=...)`。
+典型 AI 流程：
+
+- 画新电路：`proteus_library(search/pins)` 确认器件与引脚 → 写设计 JSON → `proteus_design_validate` → `proteus_build` → `proteus_verify` → 需要仿真的话 `proteus_run(seconds>0, log=true, netlist=...)`。
+- 读已有工程：`proteus_export_design(project)` → 成功则拿到 `design`（改 JSON 后再 `proteus_design_validate` / `proteus_build` / `proteus_verify`）；若返回 `fallback:"image"`，显式停止猜测并改为**图片理解**（请用户提供 Proteus 原理图截图，直接看图分析）。
 
 ## 实现要点（Proteus 8.11 Build 30052 实测）
 
@@ -114,7 +129,7 @@ node src/cli.mjs bind --project legacy.xml --hex app.hex [--dry-run]
 - Simulation Log 是 `Simulation Log` 子窗内的 `SysListView32`；用 `LVM_GETITEMCOUNT` + 远程缓冲的 `LVM_GETITEMTEXTW` 读取行（PDS.EXE 为 32 位，`LVITEMW` 布局 `mask,iItem,iSubItem,iState,iStateMask,pszText,cchTextMax,iImage,lParam,iIndent`）。
 - Netlist Compiler 对话框按控件 id 驱动：作用域选 **File(s)**(513)、Logical(1025)、Whole Design(1537)、Flatten(2049)、SDF(2560)、OK(1)，随后在保存框 Edit(1148)/OK(1) 填路径，Proteus 直接写出 `.SDF`（自动补扩展名）。早期版本走 Viewer(512) 结果窗的 Save As(144)，实测在极小电路上会偶发写出未初始化缓冲（430 字节乱码 `.TXT`），已弃用该路径。
 - 退出时若 20 s 未退出：关闭可见对话框 → `WM_CLOSE` → 最后才 `TerminateProcess` 并记 warning。
-- 原理图编译核心 vendoring 自 MIT 项目 `zgxaxdd/proteus-811-automation`（commit `2053589b`），原文件保持未改，见 `schematic/README.md`；胶水在 `driver/proteus_schematic.py`（build / expect / validate / library）与 `src/schematic.mjs`（SDF 解析、连通性比对、verify 编排）。
+- 原理图编译核心 vendoring 自 MIT 项目 `zgxaxdd/proteus-811-automation`（commit `2053589b`），原文件保持未改，见 `schematic/README.md`；胶水在 `driver/proteus_schematic.py`（build / export-design / expect / validate / library）与 `src/schematic.mjs`（SDF 解析、连通性比对、反向导出、verify 编排）。
 - `verify` 的比对不看网络名（真实导线在 SDF 里是 `#00032` 这类合成名），而是按连通闭包：每条设计网络的引脚必须全部落在同一个 SDF 网络里，且该 SDF 网络不得混入属于其他设计网络的引脚；电源/地端子按 `kind:name` 合成一组；SDF 中不属于任何设计网络的隐藏电源引脚（如 `U3.VSS`）忽略。
 
 ## 已知限制
@@ -124,10 +139,11 @@ node src/cli.mjs bind --project legacy.xml --hex app.hex [--dry-run]
 - 隔离桌面下截图抓不到原理图画布（窗口框架/工具栏可以）。
 - 自动摆放/连线只能**生成新工程**，不能往已有工程里增量加器件；只能用本机 Proteus 器件库中已有的器件与模型。
 - 真实 `.pdsprj`（ZIP，内含二进制 `ROOT.DSN`）的通用原地编辑仍只读；`bind` 只对实验性单文件 XML 生效。
+- `export-design` 只能离线反解 vendored 解码器完整支持的图页（本编译器生成/兼容的简单图页）；读不出来时必须走图片理解，不能保证无损还原任意 Proteus 合同的坐标/模型/固件绑定。
 - 仿真日志只包含 Proteus 写到日志窗的行（模型版本、加载固件/网表等），不含 MCU 变量或 LCD 画面。
 
 ## 测试
 
 ```powershell
-npm test   # 34 个用例：ZIP/XML/DSN 解析、CLI 防呆、驱动参数、MCP 协议、设计校验、离线 build、SDF 解析与连通性比对；不启动 Proteus
+npm test   # 37 个用例：ZIP/XML/DSN 解析、CLI 防呆、驱动参数、MCP 协议、设计校验、离线 build、逆向 export-design 与回退、SDF 解析与连通性比对；不启动 Proteus
 ```

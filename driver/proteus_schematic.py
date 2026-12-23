@@ -9,6 +9,7 @@ desktop driver in ``proteus_driver.py``.
 Subcommands:
     build <design.json> [--out out.pdsprj] [--template t.pdsprj]
                         [--no-label-fallback] [--title T] [--exe PDS.EXE]
+    export-design <project.pdsprj> [--out design.json]
     expect <design.json> [--template t.pdsprj] [--exe PDS.EXE]
     validate <design.json> [--exe PDS.EXE]
     library --search <query> [--limit N] [--exe PDS.EXE]
@@ -82,6 +83,277 @@ def cmd_build(args):
     payload = report.to_dict()
     payload["ok"] = True
     payload["output"] = str(path)
+    return payload
+
+
+class CommandFailure(Exception):
+    """A failure with an explicit machine-readable payload (code/fallback/...)."""
+
+    def __init__(self, message, **extra):
+        super().__init__(message)
+        self.payload = {"ok": False, "error": message, **extra}
+
+
+IMAGE_FALLBACK_HINT = (
+    "该 .pdsprj 无法离线解码为原理图结构。请转向图片理解：在 Proteus 中打开工程并截取原理图，"
+    "把截图粘贴/拖入聊天，由模型直接看图分析。"
+)
+
+
+def _decode_rotation(raw):
+    """Decode the native instance rotation word into (degrees, mirror_x, mirror_y)."""
+    value = int(raw or 0)
+    low = value & 0xFFFF
+    if low >= 0x8000:
+        low -= 0x10000
+    if low % 900 != 0:
+        return None, bool(value & 0x10000), bool(value & 0x20000)
+    return (low // 10) % 360, bool(value & 0x10000), bool(value & 0x20000)
+
+
+def _ambiguous_device_libraries(devices):
+    """Return ``{device: library}`` for device names shipped by several LIBs.
+
+    The design format needs an explicit ``library`` only when a device name is
+    ambiguous (e.g. RES/CAP exist in DEVICE and DEVIEEE). Resolution is
+    best-effort: when no local Proteus catalogue is available the design is
+    still exported without the selector.
+    """
+    try:
+        import device_library
+        import paths
+
+        root = paths.library_root()
+        if root is None:
+            return {}
+        catalogue = device_library.Library(root)
+        entries = getattr(catalogue, "_entries", [])
+        by_name = {}
+        for entry in entries:
+            by_name.setdefault(str(entry.get("name", "")).casefold(), set()).add(str(entry.get("library", "")))
+        canonical = ("DEVICE", "DIGITAL", "ANALOG", "DISPLAY", "MEMORY",
+                     "MCS8051", "MICRO", "PLD", "TTL", "CMOS")
+        resolved = {}
+        for device in devices:
+            libraries = sorted(by_name.get(str(device).casefold(), ()))
+            if len(libraries) <= 1:
+                continue
+            preferred = [name for name in libraries if name.upper() in canonical]
+            resolved[device] = preferred[0] if preferred else libraries[0]
+        return resolved
+    except Exception:  # noqa: BLE001 - export stays usable without a Proteus install
+        return {}
+
+
+def _export_design_data(circuit, project):
+    """Convert a decoded Circuit into a buildable proteus811.design.v1 dict."""
+    import design as design_module
+
+    parts_raw = circuit.components()
+    terminals_raw = circuit.terminals()
+    groups = circuit.nets()
+    warnings = []
+
+    parts = []
+    layout_parts = []
+    libraries = _ambiguous_device_libraries([str(item.get("device") or "") for item in parts_raw])
+    for item in parts_raw:
+        ref = str(item.get("ref") or "")
+        device = str(item.get("device") or "")
+        value = str(item.get("value") or device)
+        part = {"ref": ref, "device": device, "value": value}
+        if libraries.get(device):
+            part["library"] = libraries[device]
+        parts.append(part)
+        rotation, mirror_x, mirror_y = _decode_rotation(item.get("rotation_raw"))
+        if rotation is None:
+            warnings.append(f"{ref}: 无法识别的旋转值 {item.get('rotation_raw')}，layout 中按 0° 记录")
+            rotation = 0
+        pos = item.get("position") or {}
+        layout_parts.append({
+            "ref": ref,
+            "x": pos.get("x"),
+            "y": pos.get("y"),
+            "rotation": rotation,
+            "mirror": [mirror_x, mirror_y],
+        })
+
+    # Non-label terminals (power/ground/input/output/bidir) are emitted as-is;
+    # label terminals are folded into label-style nets below.
+    terminal_pins = {}
+    terminals = []
+    seen_terminals = set()
+    for item in terminals_raw:
+        kind = item.get("kind") or "label"
+        pin = item.get("pin")
+        if not pin:
+            continue
+        pin_key = (pin[0], pin[1])
+        if kind != "label":
+            terminal_pins.setdefault(pin_key, []).append((kind, item.get("name") or ""))
+            name = item.get("name") or ("GND" if kind == "ground" else "VCC" if kind == "power" else "")
+            if not name:
+                warnings.append(f"端子 {pin[0]}.{pin[1]} 缺少名称，已跳过")
+                continue
+            key = (kind, name, pin_key)
+            if key in seen_terminals:
+                continue
+            seen_terminals.add(key)
+            terminals.append({"kind": kind, "name": name, "pin": f"{pin_key[0]}.{pin_key[1]}"})
+
+    label_by_pin = {}
+    label_terminals = []
+    for item in terminals_raw:
+        if (item.get("kind") or "label") != "label":
+            continue
+        pin = item.get("pin")
+        name = item.get("name")
+        if not pin or not name:
+            continue
+        pin_key = (pin[0], pin[1])
+        label_by_pin.setdefault(pin_key, []).append(name)
+        label_terminals.append((pin_key, name))
+
+    def _is_pure_terminal_group(pin_keys):
+        if not pin_keys or any(pin not in terminal_pins for pin in pin_keys):
+            return False
+        names = {name for pin in pin_keys for _, name in terminal_pins[pin] if name}
+        return len(names) == 1
+
+    nets = []
+    consumed_labels = set()
+    multi_group_pins = set()
+    unconnected = 0
+    physical_nets = 0
+    synthetic = 0
+    for group in groups:
+        pin_keys = sorted((ref, pin) for ref, pin in group)
+        if len(pin_keys) < 2:
+            unconnected += len(pin_keys)
+            continue
+        physical_nets += 1
+        multi_group_pins.update(pin_keys)
+        if _is_pure_terminal_group(pin_keys):
+            # Joined only by same-name power/ground/port terminals: those
+            # terminals already describe the connection, so no net is needed.
+            continue
+        label_names = sorted({name for pin in pin_keys for name in label_by_pin.get(pin, [])})
+        if len(label_names) == 1:
+            name = label_names[0]
+            style = "label"
+            for pin in pin_keys:
+                if name in label_by_pin.get(pin, []):
+                    consumed_labels.add((pin, name))
+        else:
+            if len(label_names) > 1:
+                warnings.append(
+                    f"网络内存在多个标签 {label_names}，改用自动布线网络（原名只能保留一个）")
+            synthetic += 1
+            existing_names = {net["name"] for net in nets}
+            name = f"N{synthetic}"
+            while name in existing_names:
+                synthetic += 1
+                name = f"N{synthetic}"
+            style = "auto"
+        nets.append({
+            "name": name,
+            "pins": [f"{ref}.{pin}" for ref, pin in pin_keys],
+            "style": style,
+        })
+
+    for pin_key, name in label_terminals:
+        if (pin_key, name) in consumed_labels or pin_key in multi_group_pins:
+            continue
+        key = ("label", name, pin_key)
+        if key in seen_terminals:
+            continue
+        seen_terminals.add(key)
+        terminals.append({"kind": "label", "name": name, "pin": f"{pin_key[0]}.{pin_key[1]}"})
+
+    title = getattr(circuit, "_title", None) or Path(project).stem
+    design = {
+        "schema": design_module.SCHEMA,
+        "title": title,
+        "units": "grid",
+        "parts": parts,
+        "nets": nets,
+        "terminals": terminals,
+    }
+    try:
+        model = design_module.Design.from_dict(design).validate()
+    except Exception as exc:  # noqa: BLE001
+        raise CommandFailure(
+            f"反解结果未通过设计校验: {exc}",
+            code="PROJECT_UNREADABLE",
+            fallback="image",
+            fallbackHint=IMAGE_FALLBACK_HINT,
+        ) from exc
+    stats = model.stats()
+    stats.update({
+        "pins": sum(len(net["pins"]) for net in nets),
+        "unconnected_pins": unconnected,
+        "native_nets": physical_nets,
+        "net_styles": {
+            "label": sum(1 for net in nets if net["style"] == "label"),
+            "auto": sum(1 for net in nets if net["style"] == "auto"),
+        },
+    })
+    return design, stats, warnings, layout_parts
+
+
+def cmd_export_design(args):
+    """Offline reverse conversion: .pdsprj -> proteus811.design.v1.
+
+    Reads only the project file (no Proteus launch, no installation lookup).
+    Projects the vendored codec cannot fully decode produce an explicit
+    ``fallback: "image"`` failure so the caller can switch to screenshot/image
+    understanding instead of silently guessing.
+    """
+    from component_codec import Circuit
+
+    project = Path(args.project).expanduser()
+    if not project.is_file():
+        raise CommandFailure(f"工程文件不存在: {project}", code="PROJECT_NOT_FOUND")
+    try:
+        ok, reason = Circuit.editable(str(project))
+    except Exception as exc:  # noqa: BLE001
+        ok, reason = False, f"{type(exc).__name__}: {exc}"
+    if not ok:
+        raise CommandFailure(
+            f"无法离线读取原理图: {reason}",
+            code="PROJECT_UNREADABLE",
+            fallback="image",
+            fallbackHint=IMAGE_FALLBACK_HINT,
+        )
+    try:
+        circuit = Circuit.open(str(project))
+    except Exception as exc:  # noqa: BLE001
+        raise CommandFailure(
+            f"无法离线读取原理图: {type(exc).__name__}: {exc}",
+            code="PROJECT_UNREADABLE",
+            fallback="image",
+            fallbackHint=IMAGE_FALLBACK_HINT,
+        ) from exc
+
+    design, stats, warnings, layout_parts = _export_design_data(circuit, project)
+    payload = {
+        "ok": True,
+        "project": str(project.resolve()),
+        "design": design,
+        "stats": stats,
+        "layout": {
+            "units": "native",
+            "parts": layout_parts,
+        },
+        "warnings": warnings,
+    }
+    if args.out:
+        destination = Path(args.out).expanduser().resolve()
+        if destination == project.resolve():
+            raise CommandFailure("输出路径不能与工程文件相同", code="INVALID_INPUT")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(design, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        payload["output"] = str(destination)
     return payload
 
 
@@ -171,6 +443,11 @@ def _parser():
     build.add_argument("--exe")
     build.set_defaults(func=cmd_build)
 
+    export_design = sub.add_parser("export-design")
+    export_design.add_argument("project")
+    export_design.add_argument("--out")
+    export_design.set_defaults(func=cmd_export_design)
+
     expect = sub.add_parser("expect")
     expect.add_argument("design")
     expect.add_argument("--template")
@@ -193,14 +470,18 @@ def _parser():
 
 
 def main(argv=None):
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
     try:
         payload = args.func(args)
         _emit(payload)
         return 0
     except Exception as exc:  # noqa: BLE001 - every failure becomes one JSON line
-        _emit({"ok": False, "error": f"{type(exc).__name__}: {exc}",
-               "traceback": traceback.format_exc()[-2000:]})
+        payload = getattr(exc, "payload", None)
+        if payload is None:
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                       "traceback": traceback.format_exc()[-2000:]}
+        _emit(payload)
         return 1
 
 

@@ -21,12 +21,13 @@ test('MCP initialize 返回协议版本与 serverInfo', async () => {
   assert.equal(await handleMessage({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
 });
 
-test('MCP tools/list 提供 inspect/run/build/verify/design/library 六个工具', async () => {
+test('MCP tools/list 提供 inspect/run/build/verify/export_design/design/library 七个工具', async () => {
   const res = await handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const names = res.result.tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
     'proteus_build',
     'proteus_design_validate',
+    'proteus_export_design',
     'proteus_inspect',
     'proteus_library',
     'proteus_run',
@@ -37,7 +38,7 @@ test('MCP tools/list 提供 inspect/run/build/verify/design/library 六个工具
     assert.equal(tool.inputSchema.type, 'object');
     assert.ok(tool.description.length > 10);
   }
-  for (const name of ['proteus_inspect', 'proteus_run', 'proteus_verify']) {
+  for (const name of ['proteus_inspect', 'proteus_run', 'proteus_verify', 'proteus_export_design']) {
     assert.ok(byName[name].inputSchema.required.includes('project'), name);
   }
   for (const name of ['proteus_build', 'proteus_design_validate']) {
@@ -47,6 +48,7 @@ test('MCP tools/list 提供 inspect/run/build/verify/design/library 六个工具
   assert.ok(byName.proteus_run.inputSchema.properties.firmware);
   assert.ok(byName.proteus_run.inputSchema.properties.mcu);
   assert.ok(byName.proteus_build.inputSchema.properties.label_fallback);
+  assert.ok(byName.proteus_export_design.inputSchema.properties.out);
 });
 
 test('MCP tools/call proteus_inspect 读取真实样例', async (t) => {
@@ -90,7 +92,7 @@ test('MCP stdio 子进程握手与 tools/list', () => {
   assert.equal(msgs[0].id, 1);
   assert.equal(msgs[0].result.protocolVersion, '2024-11-05');
   assert.equal(msgs[1].id, 2);
-  assert.equal(msgs[1].result.tools.length, 6);
+  assert.equal(msgs[1].result.tools.length, 7);
 });
 
 test('MCP tools/call 原理图工具：缺参报错、库查询可用', async (t) => {
@@ -107,6 +109,20 @@ test('MCP tools/call 原理图工具：缺参报错、库查询可用', async (t
   const pins = JSON.parse(r4.result.content[0].text);
   assert.equal(pins.ok, true);
   assert.deepEqual(pins.pins.map((p) => p.name), ['1', '2']);
+});
+
+test('MCP tools/call proteus_export_design：读不出来时显式返回 fallback=image', async () => {
+  const missing = await handleMessage({ jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'proteus_export_design', arguments: { project: 'Z:/definitely/missing.pdsprj' } } });
+  assert.equal(missing.result.isError, true);
+  assert.match(missing.result.content[0].text, /PROJECT_NOT_FOUND/);
+  const bad = path.resolve(__dirname, '..', 'package.json');
+  const res = await handleMessage({ jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'proteus_export_design', arguments: { project: bad } } });
+  assert.equal(res.result.isError, true);
+  const payload = JSON.parse(res.result.content[0].text);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.code, 'PROJECT_UNREADABLE');
+  assert.equal(payload.fallback, 'image');
+  assert.match(payload.fallbackHint, /图片|截图/);
 });
 
 test('summarizeInspect 裁剪属性大字段', () => {

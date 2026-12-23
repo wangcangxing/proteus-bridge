@@ -31,7 +31,13 @@ function runSchematic(args, { timeout = 240000, python } = {}) {
   const parsed = lastJsonLine(r.stdout);
   if (r.status !== 0 || !parsed || parsed.ok !== true) {
     const detail = parsed?.error || String(r.stderr || '').trim() || `exit ${r.status}`;
-    throw new Error(detail);
+    const error = new Error(detail);
+    if (parsed && typeof parsed === 'object') {
+      if (parsed.code) error.code = parsed.code;
+      if (parsed.fallback) error.fallback = parsed.fallback;
+      if (parsed.fallbackHint) error.fallbackHint = parsed.fallbackHint;
+    }
+    throw error;
   }
   return parsed;
 }
@@ -110,6 +116,40 @@ function reservedNetWarnings(nets) {
     }
   }
   return warnings;
+}
+
+/**
+ * Offline reverse conversion: existing .pdsprj -> proteus811.design.v1.
+ * Only projects the vendored codec can fully account for are accepted; an
+ * unreadable project throws an Error carrying `code` / `fallback` / `fallbackHint`
+ * so the caller can explicitly switch to image understanding.
+ */
+export function exportSchematicDesign({ project, out, python } = {}) {
+  const clean = String(project ?? '').trim();
+  if (!clean) {
+    const error = new Error('需要提供工程文件路径（.pdsprj）');
+    error.code = 'INVALID_INPUT';
+    throw error;
+  }
+  if (!fs.existsSync(clean)) {
+    const error = new Error(`工程文件不存在: ${clean}`);
+    error.code = 'PROJECT_NOT_FOUND';
+    throw error;
+  }
+  if (!fs.statSync(clean).isFile()) {
+    const error = new Error(`工程路径不是文件: ${clean}`);
+    error.code = 'PROJECT_NOT_FOUND';
+    throw error;
+  }
+  const args = ['export-design', clean];
+  if (out) args.push('--out', out);
+  const report = runSchematic(args, { python });
+  return {
+    ...report,
+    ok: true,
+    project: path.resolve(clean),
+    ...(report.output ? { output: path.resolve(report.output) } : {}),
+  };
 }
 
 export function expectSchematicNetlist({ design, template, exe, python } = {}) {

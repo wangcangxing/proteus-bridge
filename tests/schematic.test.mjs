@@ -9,6 +9,7 @@ import {
   buildSchematic,
   compareNetlists,
   expectSchematicNetlist,
+  exportSchematicDesign,
   parseSdfNetlist,
   validateDesign,
 } from '../src/schematic.mjs';
@@ -160,6 +161,78 @@ test('buildSchematic 离线生成真实 RC 工程并通过 expect 解析引脚',
     assert.deepEqual(outNet.pins.slice().sort(), ['C1.1', 'R1.2']);
     const ret = expected.nets.find((n) => n.name === 'RET');
     assert.deepEqual(ret.pins.slice().sort(), ['C1.2', 'R1.1']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('exportSchematicDesign 离线反解生成的工程并能重新 build（可逆）', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-export-'));
+  try {
+    const built = path.join(dir, 'rc.pdsprj');
+    try {
+      buildSchematic({ design: RC_DESIGN, out: built });
+    } catch (err) {
+      if (skipIfNoEnvironment(t, err)) return;
+      throw err;
+    }
+    const designOut = path.join(dir, 'rc-export.json');
+    const exported = exportSchematicDesign({ project: built, out: designOut });
+    assert.equal(exported.ok, true);
+    assert.equal(exported.output, path.resolve(designOut));
+    assert.equal(exported.stats.parts, 2);
+    assert.equal(exported.stats.nets, 2);
+    assert.equal(exported.stats.terminals, 0);
+    assert.equal(exported.stats.pins, 4);
+    assert.equal(exported.stats.unconnected_pins, 0);
+    assert.deepEqual(exported.design.parts.map((p) => p.ref).sort(), ['C1', 'R1']);
+    assert.equal(exported.design.parts.find((p) => p.ref === 'C1').library, 'DEVICE');
+    const ret = exported.design.nets.find((n) => n.name === 'RET');
+    assert.equal(ret.style, 'label');
+    assert.deepEqual(ret.pins.slice().sort(), ['C1.2', 'R1.1']);
+    const wireNet = exported.design.nets.find((n) => n.name !== 'RET');
+    assert.equal(wireNet.style, 'auto');
+    assert.deepEqual(wireNet.pins.slice().sort(), ['C1.1', 'R1.2']);
+    assert.equal(exported.layout.parts.length, 2);
+    assert.ok(exported.layout.parts.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y)));
+
+    // The exported design validates and compiles back into a real project.
+    const validated = validateDesign({ design: designOut });
+    assert.equal(validated.stats.parts, 2);
+    const rebuilt = path.join(dir, 'rc-rebuilt.pdsprj');
+    const rebuiltReport = buildSchematic({ design: designOut, out: rebuilt });
+    assert.equal(rebuiltReport.ok, true);
+    assert.equal(rebuiltReport.counts.parts, 2);
+    assert.equal(rebuiltReport.counts.nets, 2);
+    assert.deepEqual([...fs.readFileSync(rebuilt).subarray(0, 4)], [0x50, 0x4b, 0x03, 0x04]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('exportSchematicDesign 对无法解码的工程抛出 code/fallback=image，CLI 同样显式输出', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-export-bad-'));
+  try {
+    const bad = path.join(dir, 'not-decodable.pdsprj');
+    fs.writeFileSync(bad, 'not a real proteus project', 'utf8');
+    let caught = null;
+    try {
+      exportSchematicDesign({ project: bad });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, 'expected exportSchematicDesign to throw');
+    assert.equal(caught.code, 'PROJECT_UNREADABLE');
+    assert.equal(caught.fallback, 'image');
+    assert.match(caught.fallbackHint, /图片|截图/);
+
+    const cli = spawnSync(process.execPath, [CLI_PATH, 'export-design', bad, '--json'], { encoding: 'utf8', windowsHide: true });
+    assert.equal(cli.status, 1);
+    const payload = JSON.parse(cli.stderr.trim());
+    assert.equal(payload.ok, false);
+    assert.equal(payload.code, 'PROJECT_UNREADABLE');
+    assert.equal(payload.fallback, 'image');
+    assert.match(payload.fallbackHint, /图片|截图/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
