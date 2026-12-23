@@ -42,7 +42,8 @@ BM_CLICK = 0x00F5
 WM_CLOSE = 0x0010
 
 # Netlist Compiler dialog control ids (stable across locales of this build).
-NL_SCOPE_DIAGRAM = 512
+NL_SCOPE_VIEWER = 512
+NL_SCOPE_FILE = 513
 NL_MODE_DIGITAL = 1025
 NL_OUTPUT_WHOLE_DESIGN = 1537
 NL_DETAIL_FLATTEN = 2049
@@ -601,6 +602,14 @@ class IsolatedProteus:
         return _capture_window_png(self.main, out_path)
 
     def export_netlist(self, destination, timeout=40):
+        """Compile the logical netlist straight to a file (Scope: File(s)).
+
+        Using the ``File(s)`` scope makes Proteus write the SDF file directly
+        from the compiler instead of saving the custom-drawn NETLIST viewer
+        window. The viewer Save As path was observed to intermittently write
+        an uninitialised buffer (a 430-byte garbage ``.TXT``) on very small
+        circuits; the direct file path is deterministic and has no render race.
+        """
         destination = Path(destination).resolve()
         if destination.exists():
             raise DriverError(f"destination already exists: {destination}")
@@ -610,7 +619,7 @@ class IsolatedProteus:
             lambda r: r["cls"] == "#32770" and any(k["cid"] == NL_FORMAT_SDF for k in _children(r["hwnd"])),
             timeout, "Netlist Compiler dialog")
         by_cid = {k["cid"]: k for k in _children(dialog["hwnd"])}
-        for cid in (NL_SCOPE_DIAGRAM, NL_MODE_DIGITAL, NL_OUTPUT_WHOLE_DESIGN, NL_DETAIL_FLATTEN, NL_FORMAT_SDF):
+        for cid in (NL_SCOPE_FILE, NL_MODE_DIGITAL, NL_OUTPUT_WHOLE_DESIGN, NL_DETAIL_FLATTEN, NL_FORMAT_SDF):
             if cid not in by_cid:
                 raise DriverError(f"Netlist Compiler dialog missing control id {cid}")
             user32.PostMessageW(by_cid[cid]["hwnd"], BM_CLICK, 0, 0)
@@ -618,16 +627,9 @@ class IsolatedProteus:
         if NL_BUTTON_OK not in by_cid:
             raise DriverError("Netlist Compiler OK button missing")
         user32.PostMessageW(by_cid[NL_BUTTON_OK]["hwnd"], BM_CLICK, 0, 0)
-        result = self._wait_window(
-            lambda r: r["cls"] == "LX_APPLN_NoDC" and r["title"].startswith("NETLIST"),
-            timeout, "NETLIST result window")
-        save = [k for k in _children(result["hwnd"]) if k["cls"] == "Button" and k["cid"] == 144]
-        if not save:
-            raise DriverError("NETLIST window has no Save As button (cid 144)")
-        user32.PostMessageW(save[0]["hwnd"], BM_CLICK, 0, 0)
         file_dialog = self._wait_window(
             lambda r: r["cls"] == "#32770" and any(k["cls"] == "Edit" and k["cid"] == 1148 for k in _children(r["hwnd"])),
-            timeout, "Save Text dialog")
+            timeout, "Compile Netlist file dialog")
         time.sleep(0.25)
         edit = [k for k in _children(file_dialog["hwnd"]) if k["cls"] == "Edit" and k["cid"] == 1148][0]
         requested = destination.with_suffix("") if destination.suffix.lower() == ".sdf" else destination
@@ -635,20 +637,26 @@ class IsolatedProteus:
         time.sleep(0.3)
         ok_btn = [k for k in _children(file_dialog["hwnd"]) if k["cls"] == "Button" and k["cid"] == 1]
         if not ok_btn:
-            raise DriverError("Save Text dialog has no OK button (cid 1)")
+            raise DriverError("Compile Netlist file dialog has no Save button (cid 1)")
         user32.PostMessageW(ok_btn[0]["hwnd"], BM_CLICK, 0, 0)
+        candidates = (Path(str(requested) + ".SDF"), Path(str(requested) + ".sdf"),
+                      Path(str(requested) + ".TXT"), requested, destination)
         end = time.monotonic() + timeout
         produced = None
-        next_retry = time.monotonic() + 6.0
+        text = ""
+        next_retry = time.monotonic() + 5.0
         while time.monotonic() < end:
-            for cand in (Path(str(requested) + ".TXT"), Path(str(requested) + ".txt"), requested, destination):
+            for cand in candidates:
                 if cand.exists() and cand.stat().st_size > 0:
-                    produced = cand
-                    break
+                    payload = cand.read_bytes()
+                    if payload.startswith(b"ISIS SCHEMATIC DESCRIPTION FORMAT"):
+                        produced = cand
+                        text = payload.decode("cp1252", errors="replace")
+                        break
             if produced:
                 break
             if time.monotonic() >= next_retry:
-                # The Save Text dialog may still be open (first OK click raced the dialog setup);
+                # The save dialog may still be open (first click raced the dialog setup);
                 # re-submit once, or surface any error message box.
                 dialogs = [r for r in self._top_windows() if r["cls"] == "#32770" and r["visible"]]
                 for dlg in dialogs:
@@ -664,16 +672,15 @@ class IsolatedProteus:
                     else:
                         texts = " | ".join(k["text"] for k in kids if k["text"])[:300]
                         raise DriverError(f"Proteus dialog while saving netlist: {dlg['title']!r} {texts}")
-            time.sleep(0.3)
+            time.sleep(0.25)
         if not produced:
-            raise DriverError(f"Proteus did not write the netlist near {requested}")
-        time.sleep(0.4)
-        text = produced.read_text(encoding="cp1252", errors="replace")
-        if not text.startswith("ISIS SCHEMATIC DESCRIPTION FORMAT"):
-            raise DriverError("exported file is not an ISIS SDF netlist")
+            existing = [str(c) for c in candidates if c.exists()]
+            raise DriverError(f"Proteus did not write an ISIS SDF netlist near {requested}"
+                              + (f" (existing: {existing})" if existing else ""))
         if produced != destination:
             if destination.exists():
                 destination.unlink()
+            time.sleep(0.2)
             produced.replace(destination)
         parts, nets = _count_sdf(text)
         return {"path": str(destination), "bytes": destination.stat().st_size, "parts": parts, "nets": nets}

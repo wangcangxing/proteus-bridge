@@ -1,0 +1,13 @@
+{
+  "schema": "proteus811.design.v1",
+  "title": "RC low-pass",
+  "units": "grid",
+  "parts": [
+    {"ref": "R1", "device": "RES", "value": "2.2k", "library": "DEVICE"},
+    {"ref": "C1", "device": "CAP", "value": "100n", "library": "DEVICE"}
+  ],
+  "nets": [
+    {"name": "OUT", "pins": ["R1.2", "C1.1"], "style": "wire"},
+    {"name": "RET", "pins": ["C1.2", "R1.1"], "style": "label"}
+  ]
+}

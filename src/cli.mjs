@@ -6,6 +6,13 @@ import { parseArgs } from 'node:util';
 import { inspectPdsprjFile, bindHexToProjectXml } from './pdsprj-bridge.mjs';
 import { isZipBuffer } from './zip-reader.mjs';
 import { autoRun } from './driver.mjs';
+import {
+  buildSchematic,
+  libraryPins,
+  librarySearch,
+  validateDesign,
+  verifySchematic,
+} from './schematic.mjs';
 
 function printHelp() {
   console.log(`proteus-bridge CLI
@@ -28,8 +35,25 @@ function printHelp() {
       --seconds 为墙钟运行秒数（0 = 不启动仿真）。可用环境变量 PROTEUS_EXE 指定 PDS.EXE，
       PROTEUS_PYTHON 指定 Python 3.10+ 解释器。
 
+  node src/cli.mjs build <design.json> [-o out.pdsprj] [--template <in.pdsprj>] [--no-label-fallback] [--title <T>] [--exe <PDS.EXE>] [--json]
+      离线编译电路设计 JSON（schema proteus811.design.v1：parts / nets / terminals）：
+      自动摆放器件（按真实符号外框）、A* 自动布线（导线/干线/标签），字节级写入真实 .pdsprj。
+      不启动 Proteus、不修改安装目录；输出包含逐网络报告（策略/长度/原因）。
+
+  node src/cli.mjs verify <out.pdsprj> --design <design.json> [--template <in.pdsprj>] [--workdir <dir>] [--exe <PDS.EXE>] [--json]
+      用真实 Proteus 校验生成工程：隔离实例打开副本并导出原生 SDF 网表，
+      与设计逻辑网表（器件引脚名经安装库解析）按连通性逐网络比对，返回 parts/nets 差异与失败原因。
+
+  node src/cli.mjs design validate <design.json> [--json]
+      离线校验设计 JSON（未知器件位号、孤立引脚、一脚多网等）。
+
+  node src/cli.mjs library search <query> [--limit <N>] [--json]
+  node src/cli.mjs library pins <device> [--library <NAME>] [--json]
+      查询本机 Proteus 器件库（器件名/库名，或真实引脚名列表，写设计前先确认引脚）。
+
   node src/cli.mjs mcp
-      以 stdio 启动 MCP 服务器（等价于 node src/mcp.mjs），提供 proteus_inspect / proteus_run 工具。
+      以 stdio 启动 MCP 服务器（等价于 node src/mcp.mjs），提供 proteus_inspect / proteus_run /
+      proteus_build / proteus_verify / proteus_design_validate / proteus_library 工具。
 `);
 }
 
@@ -88,6 +112,13 @@ function main() {
     options: {
       project: { type: 'string', short: 'p' },
       hex: { type: 'string' },
+      out: { type: 'string', short: 'o' },
+      template: { type: 'string' },
+      'no-label-fallback': { type: 'boolean', default: false },
+      title: { type: 'string' },
+      design: { type: 'string' },
+      library: { type: 'string' },
+      limit: { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
       seconds: { type: 'string' },
@@ -224,6 +255,103 @@ function main() {
       console.log(lines.join('\n'));
     });
     return;
+  }
+
+  if (command === 'build') {
+    const designPath = positionals[0] || values.design;
+    if (!designPath) throw new Error('build 需要提供设计文件路径（design.json）');
+    const outPath = values.out || designPath.replace(/\.json$/i, '') + '.pdsprj';
+    const r = buildSchematic({
+      design: designPath,
+      out: outPath,
+      template: values.template,
+      labelFallback: !values['no-label-fallback'],
+      title: values.title,
+      exe: values.exe,
+    });
+    output(asJson, r, (res) => {
+      const c = res.counts || {};
+      const styles = Object.entries(c.by_style || {}).map(([k, v]) => `${k} ${v}`).join(', ');
+      const lines = [];
+      lines.push(`[build] ${designPath} -> ${res.output}`);
+      lines.push(`  器件 ${c.parts} | 网络 ${c.nets}（${styles || '无'}）| 端子 ${c.terminals} | 导线 ${c.wire_length_mm} mm`);
+      if (res.routing) {
+        const rt = res.routing;
+        lines.push(`  布线: 导线 ${rt.wire ?? 0} / 干线 ${rt.trunk ?? 0} / 标签 ${rt.label ?? 0} / 未画 ${rt.none ?? 0}，失败 ${rt.failed ?? 0}，拐弯 ${rt.bends ?? 0}，耗时 ${rt.elapsed_s ?? '-'}s`);
+      }
+      for (const w of res.warnings || []) lines.push(`  ! ${w}`);
+      console.log(lines.join('\n'));
+    });
+    return;
+  }
+
+  if (command === 'verify') {
+    const projectPath = positionals[0] || values.project;
+    if (!projectPath) throw new Error('verify 需要提供工程文件路径（.pdsprj）');
+    if (!values.design) throw new Error('verify 需要提供 --design <design.json>');
+    const r = verifySchematic({
+      project: projectPath,
+      design: values.design,
+      template: values.template,
+      workdir: values.workdir,
+      exe: values.exe,
+    });
+    output(asJson, r, (res) => {
+      const s = res.comparison.summary;
+      const lines = [];
+      lines.push(`[verify] ${res.project}  vs  ${res.design}`);
+      lines.push(`  ${res.ok ? 'PASS' : 'FAIL'} | 器件 ${s.partsFound}/${s.partsExpected} | 网络 ${s.netsMatched}/${s.netsExpected} | 引脚 ${s.pinsMatched}/${s.pinsExpected}`);
+      lines.push(`  Proteus 网表: ${res.netlist.parts} 器件 / ${res.netlist.nets} 网络（SDF 原始网络数）`);
+      if (res.comparison.parts.missing.length) lines.push(`  缺少器件: ${res.comparison.parts.missing.join(', ')}`);
+      if (res.comparison.parts.unexpected.length) lines.push(`  多余器件: ${res.comparison.parts.unexpected.join(', ')}`);
+      for (const m of res.comparison.parts.deviceMismatches) lines.push(`  器件不符: ${m.ref} 预期 ${m.expected} 实际 ${m.actual}`);
+      for (const f of res.comparison.failures) {
+        const why = f.reason === 'short' ? `短接/并网: ${f.extraConnections.join(', ')}`
+          : f.reason === 'open' ? `被拆到多个网络: ${f.splitAcross.map((x) => x.net).join(', ')}`
+          : `缺少引脚: ${f.missingPins.join(', ')}`;
+        lines.push(`  ✗ 网络 ${f.net}: ${why}`);
+      }
+      console.log(lines.join('\n'));
+    });
+    if (!r.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (command === 'design') {
+    const action = positionals[0];
+    const designPath = positionals[1] || values.design;
+    if (action !== 'validate') throw new Error('design 目前只支持 validate <design.json>');
+    if (!designPath) throw new Error('design validate 需要提供设计文件路径');
+    const r = validateDesign({ design: designPath, exe: values.exe });
+    output(asJson, r, (res) => {
+      console.log(`[design] ${res.stats.parts} 器件 / ${res.stats.nets} 网络 / ${res.stats.terminals} 端子 / ${res.stats.pins} 引脚`);
+      console.log(`  器件: ${res.devices.join(', ')}`);
+    });
+    return;
+  }
+
+  if (command === 'library') {
+    const action = positionals[0];
+    const query = positionals[1];
+    if (action === 'search') {
+      if (!query) throw new Error('library search 需要提供查询词');
+      const r = librarySearch({ query, limit: values.limit ? Number(values.limit) : undefined, exe: values.exe });
+      output(asJson, r, (res) => {
+        console.log(`[library] 匹配 ${res.count} 个器件`);
+        for (const d of res.devices) console.log(`  ${d.name}  (${d.library})`);
+      });
+      return;
+    }
+    if (action === 'pins') {
+      if (!query) throw new Error('library pins 需要提供器件名');
+      const r = libraryPins({ device: query, library: values.library, exe: values.exe });
+      output(asJson, r, (res) => {
+        console.log(`[library] ${res.device} @ ${res.library}${res.description ? ` — ${res.description}` : ''}`);
+        for (const p of res.pins) console.log(`  ${p.name}${p.number ? ` (#${p.number})` : ''}${p.direction ? ` ${p.direction}` : ''}`);
+      });
+      return;
+    }
+    throw new Error(`library 未知动作: ${action || '(空)'}（支持 search / pins）`);
   }
 
   if (command === 'mcp') {

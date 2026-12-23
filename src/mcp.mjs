@@ -7,6 +7,12 @@
  *   proteus_run     : closed loop on an isolated hidden Proteus 8.11 instance —
  *                     copy project -> optionally run simulation for N seconds ->
  *                     read Simulation Log / export SDF netlist / screenshot -> stop -> exit
+ *   proteus_build   : compile a design JSON (parts/nets/terminals) into a real
+ *                     .pdsprj offline — auto placement + A* routing
+ *   proteus_verify  : open a built project in an isolated Proteus, export its
+ *                     native SDF netlist and compare connectivity with the design
+ *   proteus_design_validate : offline design validation
+ *   proteus_library : search installed device catalogues / read real pin names
  *
  * Everything runs on a private desktop and a copied project; the user's desktop,
  * focus, mouse/keyboard and the original project file are never touched.
@@ -16,13 +22,21 @@ import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { inspectPdsprjFile } from './pdsprj-bridge.mjs';
 import { autoRun } from './driver.mjs';
+import {
+  buildSchematic,
+  libraryPins,
+  librarySearch,
+  validateDesign,
+  verifySchematic,
+} from './schematic.mjs';
 
-export const SERVER_INFO = { name: 'proteus-bridge', version: '0.5.0' };
+export const SERVER_INFO = { name: 'proteus-bridge', version: '0.6.0' };
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const INSTRUCTIONS = [
   'proteus-bridge 驱动本机 Proteus 8.11（E:\\qrs\\software\\Proteus 8 Professional\\BIN\\PDS.EXE）。',
-  '推荐流程：先 proteus_inspect 看工程（MCU/时钟/固件/固件工程），再 proteus_run 跑仿真并取日志/网表/截图，按结果决定下一步。',
-  'proteus_run 只在工程副本上操作、独立隐藏桌面运行，不会碰用户桌面与原始工程。',
+  '画电路：proteus_library 查器件与真实引脚名 → 写设计 JSON（schema proteus811.design.v1）→ proteus_design_validate 校验 → proteus_build 生成 .pdsprj（自动摆放 + 自动布线）→ proteus_verify 用真实 Proteus 导网表按连通性比对。',
+  '看工程/仿真：proteus_inspect 看工程（MCU/时钟/固件/固件工程），proteus_run 跑仿真并取日志/网表/截图，按结果决定下一步。',
+  'proteus_run 与 proteus_verify 只在工程副本上操作、独立隐藏桌面运行，不会碰用户桌面与原始工程；proteus_build/validate/library 完全离线，不启动 Proteus。',
 ].join('');
 
 const TOOLS = [
@@ -52,6 +66,65 @@ const TOOLS = [
         exe: { type: 'string', description: '可选：PDS.EXE 路径（默认环境变量 PROTEUS_EXE 或本机安装路径）' },
       },
       required: ['project'],
+    },
+  },
+  {
+    name: 'proteus_build',
+    description: '离线把电路设计 JSON（schema proteus811.design.v1：parts / nets / terminals）编译为真实 .pdsprj：按符号真实外框自动摆放器件、A* 迷宫布线（导线/干线/标签），字节级写工程。不启动 Proteus、不改安装目录。返回逐网络报告（策略/长度/拐弯/原因/坐标）与统计。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        design: { type: 'string', description: '设计 JSON 文件路径（schema proteus811.design.v1）' },
+        out: { type: 'string', description: '输出 .pdsprj 路径（默认与设计同名 .pdsprj）' },
+        template: { type: 'string', description: '可选：用作空白模板的 .pdsprj（默认取本机 Proteus 样例）' },
+        title: { type: 'string', description: '可选：工程标题（默认取设计 title）' },
+        label_fallback: { type: 'boolean', description: '自动布线失败时是否允许退化为网络标签，默认 true；false 则严格报错', default: true },
+        exe: { type: 'string', description: '可选：PDS.EXE 路径（用于定位安装目录的 DATA/LIBRARY 与样例模板）' },
+      },
+      required: ['design'],
+    },
+  },
+  {
+    name: 'proteus_verify',
+    description: '用真实 Proteus 校验生成工程：隔离隐藏桌面打开工程副本 → 导出原生 SDF 网表 → 与设计逻辑网表按连通性比对（器件数、逐网络引脚闭包、短路/开路）。原工程与用户桌面不受影响。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project: { type: 'string', description: '待校验的 .pdsprj 路径' },
+        design: { type: 'string', description: '生成该工程所用的设计 JSON 路径' },
+        template: { type: 'string', description: '可选：设计解析模板（与 build 时一致）' },
+        workdir: { type: 'string', description: '可选：Proteus 副本工作目录' },
+        exe: { type: 'string', description: '可选：PDS.EXE 路径' },
+      },
+      required: ['project', 'design'],
+    },
+  },
+  {
+    name: 'proteus_design_validate',
+    description: '离线校验设计 JSON（schema proteus811.design.v1）：未知器件位号、孤立引脚、一脚多网、重名网络等，不启动 Proteus。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        design: { type: 'string', description: '设计 JSON 文件路径' },
+        exe: { type: 'string', description: '可选：PDS.EXE 路径（仅用于定位库）' },
+      },
+      required: ['design'],
+    },
+  },
+  {
+    name: 'proteus_library',
+    description: '查询本机 Proteus 器件库：action=search 按关键词找器件（返回器件名与库名）；action=pins 读取器件真实引脚名（写设计前确认引脚名）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['search', 'pins'], description: 'search 搜索器件；pins 查引脚' },
+        query: { type: 'string', description: 'action=search 时的关键词' },
+        device: { type: 'string', description: 'action=pins 时的器件名' },
+        library: { type: 'string', description: '可选：action=pins 时指定库名（同名器件存在于多个库时）' },
+        limit: { type: 'number', description: 'action=search 时最多返回条数，默认 40' },
+        exe: { type: 'string', description: '可选：PDS.EXE 路径（仅用于定位库）' },
+      },
+      required: ['action'],
     },
   },
 ];
@@ -127,6 +200,59 @@ export async function callTool(name, args = {}) {
       firmware: args.firmware || undefined,
       mcu: args.mcu || undefined,
       workdir: args.workdir || undefined,
+      exe: args.exe || undefined,
+    });
+  }
+  if (name === 'proteus_build') {
+    if (!args || typeof args.design !== 'string' || !args.design) {
+      throw new Error('proteus_build 需要参数 design（设计 JSON 路径）');
+    }
+    return buildSchematic({
+      design: args.design,
+      out: args.out || undefined,
+      template: args.template || undefined,
+      labelFallback: args.label_fallback === undefined ? true : Boolean(args.label_fallback),
+      title: args.title || undefined,
+      exe: args.exe || undefined,
+    });
+  }
+  if (name === 'proteus_verify') {
+    if (!args || typeof args.project !== 'string' || !args.project) {
+      throw new Error('proteus_verify 需要参数 project（.pdsprj 路径）');
+    }
+    if (typeof args.design !== 'string' || !args.design) {
+      throw new Error('proteus_verify 需要参数 design（设计 JSON 路径）');
+    }
+    return verifySchematic({
+      project: args.project,
+      design: args.design,
+      template: args.template || undefined,
+      workdir: args.workdir || undefined,
+      exe: args.exe || undefined,
+    });
+  }
+  if (name === 'proteus_design_validate') {
+    if (!args || typeof args.design !== 'string' || !args.design) {
+      throw new Error('proteus_design_validate 需要参数 design（设计 JSON 路径）');
+    }
+    return validateDesign({ design: args.design, exe: args.exe || undefined });
+  }
+  if (name === 'proteus_library') {
+    if (!args || (args.action !== 'search' && args.action !== 'pins')) {
+      throw new Error('proteus_library 需要参数 action=search 或 action=pins');
+    }
+    if (args.action === 'search') {
+      if (typeof args.query !== 'string' || !args.query) throw new Error('proteus_library search 需要参数 query');
+      return librarySearch({
+        query: args.query,
+        limit: args.limit === undefined ? undefined : Number(args.limit),
+        exe: args.exe || undefined,
+      });
+    }
+    if (typeof args.device !== 'string' || !args.device) throw new Error('proteus_library pins 需要参数 device');
+    return libraryPins({
+      device: args.device,
+      library: args.library || undefined,
       exe: args.exe || undefined,
     });
   }
