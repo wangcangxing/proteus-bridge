@@ -1,5 +1,7 @@
 # proteus-bridge
 
+> 当前版本 **v0.7.0**（[Releases](https://github.com/wangcangxing/proteus-bridge/releases/tag/v0.7.0)）。零第三方依赖，下载 `proteus-bridge-0.7.0.zip` 解压后直接按下方命令运行即可。
+
 驱动本机 **Proteus 8 Professional 8.11（Build 30052）** 做离线检查、原理图生成与仿真自动化的零依赖工具：**CLI + MCP 双入口**。
 
 - 不移动鼠标、不注入键盘、不切换焦点；仿真/校验在**独立隐藏桌面**的私有 `PDS.EXE` 进程里跑，只操作工程副本。
