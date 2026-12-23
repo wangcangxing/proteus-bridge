@@ -17,7 +17,7 @@ from zipfile import ZipFile
 
 import paths
 from proteus_project import (Project, UnsupportedFormat, _lp, _need, _short, _text,
-                             detect_layout, emit_cdb, layout_signature)
+                             _valid_auxiliary, detect_layout, emit_cdb, layout_signature)
 from pin_geometry import symbol_pins, transform
 from net_edit import invalidate_routes
 
@@ -51,7 +51,8 @@ def _entities(data):
         records[reference] = {"index": record["index"], "object_id": record["object_id"],
                               "property_index": record["property_index"],
                               "pins": list(record["pins"]),
-                              "auxiliary": record["auxiliary"]}
+                              "auxiliary": record["auxiliary"],
+                              "blob": record.get("blob", b"")}
     # The bridge is (1, 1, 1, property count); expose it for round-tripping.
     bridge = bytes(data[layout["entity_end"]:layout["entity_end"] + 16])
     _need(bridge[:12] == struct.pack("<3I", 1, 1, 1), "Unknown entity/property table bridge")
@@ -98,10 +99,10 @@ def _render_component(template, ref, value, x, y, index, layout=None):
     instance[base:] = b"\0" * (4 * len(template["pins"]))
     result += instance
     auxiliary = template.get("entity_auxiliary", 0xFFFFFFFF)
-    _need(auxiliary in (0xFFFFFFFF, 0), "Unknown entity auxiliary word")
+    _need(_valid_auxiliary(auxiliary), "Unknown entity auxiliary word")
     entity = {"index": index, "kind": 2, "object_id": index, "reference": ref,
               "pins": list(template["pins"]), "property_index": index,
-              "auxiliary": auxiliary}
+              "auxiliary": auxiliary, "blob": template.get("entity_blob", b"")}
     component = {"ref": ref, "value": value, "device": template["device"],
                  "package": template.get("package", ""), "properties": actual_properties}
     return bytes(result), entity, component
@@ -142,7 +143,7 @@ def template_from_component(project, ref):
             "text_tails": tails, "instance": instance, "pins": entity["pins"],
             "x": x, "y": y, "properties": item["fields"][3]["text"],
             "package": item["cdb"]["package"], "pin_offsets": offsets, "pin_directions": directions,
-            "entity_auxiliary": entity["auxiliary"],
+            "entity_auxiliary": entity["auxiliary"], "entity_blob": entity.get("blob", b""),
             # The instance header length is per file; the pin references that
             # follow it must be written back at the same base.
             "instance_base": base,
@@ -190,6 +191,7 @@ class Circuit:
         self._parts = []
         self._connections = []
         self._terminals = []
+        self._pin_labels = {}
         self._title = 'Generated circuit'
 
     @classmethod
@@ -217,6 +219,9 @@ class Circuit:
                                        x=x, y=y, template=template, properties={}))
         circuit._connections = copy.deepcopy(graph['connections'])
         circuit._terminals = copy.deepcopy(graph.get('semantic_terminals', []))
+        # Wire labels on single-pin/dangling stubs: {pin: [label text, ...]}.
+        circuit._pin_labels = {tuple(key): list(value)
+                               for key, value in graph.get('pin_labels', {}).items()}
         for index, terminal in enumerate(circuit._terminals, 1):
             terminal.setdefault('id', f'T{index}')
         circuit._title = ET.fromstring(project._members['PROJECT.XML']).get('TITLE', Path(path).stem)
@@ -345,19 +350,28 @@ class Circuit:
             package = metadata['package']
             _need(package in metadata['pinouts'], 'Missing pin mapping for the selected package')
             mapping, power_pins, physical, common, elements = {}, set(), set(), set(), 0
+            symbol_names = {pin[0] for pin in pins}
             for line in metadata['pinouts'][package]:
-                if re.fullmatch(r'\{ELEMENTS\s*=\s*1\}', line):
+                # Installed libraries use both braced (`{PIN "A" = 1}`) and
+                # bare (`IO "A" = 1`) pinout lines; both map the same fields.
+                content = line.strip()
+                if content.startswith('{') and content.endswith('}'):
+                    content = content[1:-1].strip()
+                if re.fullmatch(r'ELEMENTS\s*=\s*1', content):
                     elements += 1
                     continue
-                group = re.fullmatch(r'\{COMMON\s*=\s*([^{}]+)\}', line)
+                group = re.fullmatch(r'COMMON\s*=\s*([^{}]+)', content)
                 if group:
                     names = [value.strip() for value in group[1].split(',')]
                     _need(not common and all(names) and len(set(names)) == len(names),
                           'Duplicate or invalid common-pin declaration')
                     common = set(names)
                     continue
-                pin_entry = re.fullmatch(r'\{(?:PIN\s+"([^"{}]+)"|PP\s+\(([^(){}]+)\))\s*=\s*'
-                                         r'([A-Za-z0-9]+(?:/[A-Za-z0-9]+)*|\*)\}', line)
+                if re.fullmatch(r'(?:PINSWAP|GATESWAP|NC)\s*=.*', content, re.IGNORECASE):
+                    continue
+                pin_entry = re.fullmatch(
+                    r'(?:(?:PIN|OP|IP|IO|BIDIR|O|I)\s+"([^"{}]+)"|PP\s*\(([^(){}]+)\))\s*=\s*'
+                    r'([A-Za-z0-9]+(?:/[A-Za-z0-9]+)*|\*)', content)
                 _need(pin_entry is not None, f'Unsupported single-unit package mapping: {line}')
                 logical, hidden, numbers = pin_entry.groups()
                 pin_name = logical or hidden
@@ -371,9 +385,13 @@ class Circuit:
                     mapping[logical] = numbers
                 else:
                     power_pins.add(hidden)
+                    # A power pin that also has a symbol pin keeps its pad so
+                    # the CDB entity still lists every symbol pin (e.g. VCC/GND).
+                    if hidden in symbol_names:
+                        mapping[hidden] = numbers
             _need(elements == 1 and common <= mapping.keys() | power_pins,
                   'Unsupported package units or common pins')
-            _need(len(mapping) == len(pins) and set(mapping) == {pin[0] for pin in pins},
+            _need(len(mapping) == len(pins) and set(mapping) == symbol_names,
                   'Package mapping does not match the symbol pins')
             # Graphic numbers may be reused annotations. CDB pin fields must use
             # the selected package's mapping, including grouped pads and '*'.
@@ -416,7 +434,8 @@ class Circuit:
             # Native tag 8 creates ACTIVECOMPONENT; tag 0 has no actuator.
             "record_tag": 8 if any(re.match(r'\{?ACTIVE=', line)
                                   for line in metadata['sections'].get('DEVICE', [])) else 0,
-            "show_properties": simple_analogue,
+            "show_properties": bool(simple_analogue) and not any(
+                line.strip() == "{" for line in properties.splitlines()),
             "library": entry["path"], "model_evidence": metadata["models"]}
         self.templates[name] = template
         return self
@@ -483,7 +502,7 @@ class Circuit:
 
     def add(self, device, ref, value, x, y, *, rotation=0, mirror_x=False, mirror_y=False, properties=None):
         _need(device in self.templates, "Device is not in the imported template library")
-        _need(isinstance(ref, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*[0-9][A-Z0-9_]*", ref), "Invalid reference")
+        _need(isinstance(ref, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*[0-9][A-Z0-9_]*(?::[A-Z0-9]+)?", ref), "Invalid reference")
         _need(len(ref) <= 63 and not any(part["ref"] == ref for part in self._parts), "Duplicate/oversized reference")
         _need(isinstance(value, str) and value and all(32 <= ord(c) < 127 for c in value), "Value must be printable ASCII")
         _short(value)
@@ -818,6 +837,17 @@ class Circuit:
                 matches = [group for group in groups if any(pin in group for pin in pins)]
                 if matches:
                     groups = [group for group in groups if group not in matches] + [set().union(*matches)]
+            # Labels on dangling/one-pin wire stubs merge nets exactly like
+            # native terminals and wire labels on connections do.
+            label_groups = {}
+            for key, labels in self._pin_labels.items():
+                for text in labels:
+                    if text:
+                        label_groups.setdefault(text, []).append(key)
+            for pins in label_groups.values():
+                matches = [group for group in groups if any(pin in group for pin in pins)]
+                if matches:
+                    groups = [group for group in groups if group not in matches] + [set().union(*matches)]
         return [sorted(group) for group in groups]
 
     def terminals(self):
@@ -827,6 +857,10 @@ class Circuit:
             item['rotation_raw'] = raw
             item['rotation'] = None if raw is None else struct.unpack('<h', struct.pack('<H', raw & 65535))[0] / 10
         return result
+
+    def pin_labels(self):
+        """Wire-label texts attached to pins: ``{(ref, pin): [text, ...]}``."""
+        return {key: list(value) for key, value in self._pin_labels.items()}
 
     def _terminal_contact(self, terminal):
         if terminal.get('position') is not None:
@@ -1032,7 +1066,7 @@ class Circuit:
         return self
 
     def rename(self, ref, new_ref):
-        _need(isinstance(new_ref, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*[0-9][A-Z0-9_]*", new_ref)
+        _need(isinstance(new_ref, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*[0-9][A-Z0-9_]*(?::[A-Z0-9]+)?", new_ref)
               and len(new_ref) <= 63 and not any(p["ref"] == new_ref for p in self._parts), "Invalid or duplicate reference")
         parts, connections = copy.deepcopy(self._parts), copy.deepcopy(self._connections)
         parts[self._index(ref)]["ref"] = new_ref
@@ -1068,7 +1102,7 @@ class Circuit:
     def copy_component(self, ref, new_ref, x, y):
         part = copy.deepcopy(self._parts[self._index(ref)])
         _need(not any(p["ref"] == new_ref for p in self._parts) and isinstance(new_ref, str)
-              and re.fullmatch(r"[A-Z][A-Z0-9_]*[0-9][A-Z0-9_]*", new_ref) and len(new_ref) <= 63,
+              and re.fullmatch(r"[A-Z][A-Z0-9_]*[0-9][A-Z0-9_]*(?::[A-Z0-9]+)?", new_ref) and len(new_ref) <= 63,
               "Invalid or duplicate reference")
         _need(all(type(v) is int and -2**31 <= v < 2**31 for v in (x, y)), "Invalid position")
         part.update(ref=new_ref, x=x, y=y)

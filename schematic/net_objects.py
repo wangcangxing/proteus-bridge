@@ -208,7 +208,7 @@ def decode_net_objects(project):
     start = dsn.index(b"OBJECT DATA\0", circuits[0]) + 12
     end = circuits[1] - 1
     _need(dsn[end] == 255, "Unexpected sheet terminator")
-    wires, terminals, junctions, ranges = {}, [], [], []
+    wires, terminals, junctions, wire_ends, ranges = {}, [], [], [], []
     from component_codec import _entities
     entities, _ = _entities(project._cdb)
     pin_references = {}
@@ -238,20 +238,31 @@ def decode_net_objects(project):
         terminals.append(terminal)
         ranges.append((offset, terminal["end"], "terminal"))
     occupied = {position for left, right, _ in ranges for position in range(left, right)}
+    # Every 0x01 node record lists the wires that meet at its position. Two to
+    # four references are a wire junction; one reference is a wire's free end
+    # (a dangling stub, often carrying a net label). Both are recognized sheet
+    # objects; only real junctions join wire networks.
     for position in range(start, end - 24):
         if position in occupied or dsn[position] != 1:
             continue
+        node_position = struct.unpack_from("<ii", dsn, position + 1)
         slots = struct.unpack_from("<4I", dsn, position + 9)
         references = [reference for reference in slots if reference]
-        cursor = position + 25
-        node_position = struct.unpack_from("<ii", dsn, position + 1)
-        if (2 <= len(references) <= 4 and len(set(references)) == len(references)
-                and all(reference in wires and node_position in (wires[reference]["points"][0], wires[reference]["points"][-1])
+        if not (1 <= len(references) <= 4 and len(set(references)) == len(references)
+                and all(reference in wires for reference in references)
+                and all(node_position in (wires[reference]["points"][0],
+                                          wires[reference]["points"][-1])
                         for reference in references)):
-            junctions.append({"offset": position, "end": cursor,
-                              "position": struct.unpack_from("<ii", dsn, position + 1), "wires": references})
-            ranges.append((position, cursor, "junction"))
-            occupied.update(range(position, cursor))
+            continue
+        if len(references) == 1:
+            wire_ends.append({"offset": position, "end": position + 25,
+                              "position": node_position, "wire": references[0]})
+            ranges.append((position, position + 25, "wire_end"))
+        else:
+            junctions.append({"offset": position, "end": position + 25,
+                              "position": node_position, "wires": references})
+            ranges.append((position, position + 25, "junction"))
+        occupied.update(range(position, position + 25))
     unknown, cursor = [], start
     for left, right, kind in sorted(ranges):
         if left > cursor:
@@ -260,6 +271,19 @@ def decode_net_objects(project):
         cursor = right
     if cursor < end:
         unknown.append({"start": cursor, "end": end, "prefix": bytes(dsn[cursor:min(end, cursor + 16)]).hex()})
+    # Sheet annotations (graphic template blocks, text regions and probes)
+    # are non-electrical; they are reported separately and never block decoding
+    # connectivity. Anything else stays an unknown object.
+    ignored_tags = {0x08: "graphic", 0x22: "annotation", 0x30: "probe"}
+    annotations, remaining = [], []
+    for item in unknown:
+        tag = dsn[item["start"]] if item["start"] < len(dsn) else None
+        if tag in ignored_tags:
+            annotations.append({"start": item["start"], "end": item["end"],
+                                "tag": tag, "kind": ignored_tags[tag]})
+        else:
+            remaining.append(item)
+    unknown = remaining
     missing = sorted({reference for reference in pin_references.values() if reference and reference not in wires}
                      | {terminal["wire"] for terminal in terminals if terminal["wire"] and terminal["wire"] not in wires})
     parents = {offset: offset for offset in wires}
@@ -300,73 +324,191 @@ def decode_net_objects(project):
             return list(reversed(points))
         raise UnsupportedFormat("Stored wire does not end at its referenced pin/node")
     connections, semantic_terminals, unsupported = [], {}, []
+    pin_labels, floating_labels = {}, []
+
+    def contact_of(terminal):
+        if "contact" not in terminal:
+            tip = transform(terminal_markers(dsn, terminal["symbol"])["$MKRNODE"], terminal["rotation"])
+            terminal["contact"] = tuple(terminal["position"][i] + tip[i] for i in (0, 1))
+        return terminal["contact"]
+
+    def remember_labels(key, labels):
+        texts = [label["text"] for label in labels if label.get("text")]
+        if not texts:
+            return
+        if key is None:
+            floating_labels.extend(text for text in texts if text not in floating_labels)
+            return
+        bucket = pin_labels.setdefault(key, [])
+        for text in texts:
+            if text not in bucket:
+                bucket.append(text)
+
     for index, terminal in enumerate(terminals):
         if not terminal["wire"]:
-            tip = transform(terminal_markers(dsn, terminal["symbol"])["$MKRNODE"], terminal["rotation"])
-            contact = tuple(terminal["position"][i] + tip[i] for i in (0, 1))
-            terminal["contact"] = contact
             semantic_terminals[index] = {"id": "T" + str(index + 1), "kind": terminal["kind"], "name": terminal["name"], "pin": None,
-                                        "position": contact, "rotation": terminal["rotation"], "label": terminal["label"]}
+                                        "position": contact_of(terminal), "rotation": terminal["rotation"], "label": terminal["label"]}
     for group_id, group in physical.items():
-        if not group["pins"]:
-            unsupported.append({"wires": group["wires"], "reason": "Wire network has no component pin"})
-            continue
         try:
-            hub = group["pins"][0]
+            nodes = physical_junctions.get(group_id, [])
             endpoints = {pin: (location(pin), pin_references[pin]) for pin in group["pins"]}
             for index in group["terminals"]:
                 terminal = terminals[index]
-                tip = transform(terminal_markers(dsn, terminal["symbol"])["$MKRNODE"], terminal["rotation"])
-                contact = tuple(terminal["position"][i] + tip[i] for i in (0, 1))
-                terminal["contact"] = contact
-                endpoints[("@TERMINAL_T" + str(index + 1), "PIN")] = (contact, terminal["wire"])
-                semantic_terminals[index] = {"id": "T" + str(index + 1), "kind": terminal["kind"], "name": terminal["name"],
-                    "pin": hub, "position": contact, "rotation": terminal["rotation"], "label": terminal["label"], "preserve_geometry": True}
-            local_connections = [{"first": hub, "second": pin, "points": None, "preserve_geometry": True}
-                                 for pin in group["pins"][1:]]
-            nodes = physical_junctions.get(group_id, [])
-            if len(endpoints) == 2 and len(group["wires"]) == 1 and not nodes:
-                keys = list(endpoints)
-                points = orient(wires[group["wires"][0]]["points"], endpoints[keys[0]][0], endpoints[keys[1]][0])
+                endpoints[("@TERMINAL_T" + str(index + 1), "PIN")] = (contact_of(terminal), terminal["wire"])
+            # Model the group as a tree whose edges are wires and whose nodes
+            # are junctions, pins/terminals, or free wire ends. A 0x01 record
+            # with a single reference, and any unmatched wire end, is a free end.
+            def wire_node_pair(wire):
+                offset = wire["offset"]
+                starts = (tuple(wire["points"][0]), tuple(wire["points"][-1]))
+                degenerate = starts[0] == starts[1]
+                choices = []
+                for end, position in enumerate(starts):
+                    options = [("junction", junction["offset"]) for junction in nodes
+                               if offset in junction["wires"]
+                               and tuple(junction["position"]) == position]
+                    options += [("endpoint", key) for key, (point, reference) in endpoints.items()
+                                if reference == offset and (tuple(point) == position or degenerate)]
+                    choices.append(options)
+                best = None
+                for first in choices[0] + [("free", offset, 0)]:
+                    for second in choices[1] + [("free", offset, 1)]:
+                        if first == second:
+                            continue
+                        score = (first[0] != "free") + (second[0] != "free")
+                        if best is None or score > best[0]:
+                            best = (score, (first, second))
+                return best[1]
+            wire_nodes = {offset: wire_node_pair(wires[offset]) for offset in group["wires"]}
+            # Prune dangling branches that reach no pin or terminal; they carry
+            # labels (and drawing geometry) but no connectivity.
+            adjacency = {}
+            for offset, pair in wire_nodes.items():
+                for node in pair:
+                    adjacency.setdefault(node, set()).add(offset)
+            removed = set()
+            queue = [node for node, edges in adjacency.items() if node[0] != "endpoint" and len(edges) <= 1]
+            while queue:
+                node = queue.pop()
+                if node[0] == "endpoint":
+                    continue
+                active = [edge for edge in adjacency.get(node, ()) if edge not in removed]
+                if len(active) > 1:
+                    continue
+                for edge in active:
+                    removed.add(edge)
+                    for other in wire_nodes[edge]:
+                        if other == node:
+                            continue
+                        adjacency[other].discard(edge)
+                        if other[0] != "endpoint" and len(adjacency[other]) <= 1:
+                            queue.append(other)
+                adjacency[node].clear()
+            kept = [wires[offset] for offset in group["wires"] if offset not in removed]
+            group_labels = [label for offset in group["wires"]
+                            for label in wires[offset]["labels"] if label.get("text")]
+            hub = group["pins"][0] if group["pins"] else None
+            if kept:
+                remember_labels(hub, group_labels)
+            elif group["pins"] or group["terminals"]:
+                # A pin or terminal on a purely dangling wire still owns its
+                # wire labels; keep them addressable on that pin.
+                if hub is not None:
+                    remember_labels(hub, group_labels)
+                elif group_labels:
+                    remember_labels(None, group_labels)
+            if not kept:
+                for index in group["terminals"]:
+                    terminal = terminals[index]
+                    semantic_terminals.setdefault(index, {
+                        "id": "T" + str(index + 1), "kind": terminal["kind"], "name": terminal["name"],
+                        "pin": None, "position": contact_of(terminal), "rotation": terminal["rotation"],
+                        "label": terminal["label"]})
+                continue
+            # Endpoints attached to surviving wires.
+            active_edges = set(wire_nodes) & {wire["offset"] for wire in kept}
+            active_nodes = {node for offset in active_edges for node in wire_nodes[offset]}
+            active_endpoints = {node[1]: (endpoints[node[1]], [offset for offset in active_edges
+                               if wire_nodes[offset][0] == node or wire_nodes[offset][1] == node])
+                               for node in active_nodes if node[0] == "endpoint"}
+            active_pins = [pin for pin in group["pins"] if pin in active_endpoints]
+            active_terminals = [index for index in group["terminals"]
+                                if ("@TERMINAL_T" + str(index + 1), "PIN") in active_endpoints]
+            active_hub = active_pins[0] if active_pins else hub
+            for index in group["terminals"]:
+                terminal = terminals[index]
+                attached = ("@TERMINAL_T" + str(index + 1), "PIN") in active_endpoints
+                semantic_terminals[index] = {"id": "T" + str(index + 1), "kind": terminal["kind"],
+                    "name": terminal["name"], "pin": active_hub if attached or active_pins else None,
+                    "position": contact_of(terminal), "rotation": terminal["rotation"],
+                    "label": terminal["label"], "preserve_geometry": True}
+            local_connections = [{"first": active_hub, "second": pin, "points": None,
+                                  "preserve_geometry": True} for pin in active_pins[1:]]
+            junction_nodes = [node for node in active_nodes if node[0] == "junction"]
+            if not junction_nodes:
+                _need(len(kept) == 1 and len(active_endpoints) == 2,
+                      "Only one wire or an explicit junction tree can be rebuilt without changing the route")
+                wire = kept[0]
+                if active_pins:
+                    origin = active_pins[0]
+                elif active_terminals:
+                    origin = ("@TERMINAL_T" + str(active_terminals[0] + 1), "PIN")
+                else:
+                    origin = next(iter(active_endpoints))
+                other = next(key for key in active_endpoints if key != origin)
+                points = orient(wire["points"], active_endpoints[origin][0][0],
+                                active_endpoints[other][0][0])
                 if local_connections:
                     local_connections[0]["points"] = points
-                    local_connections[0]["labels"] = wires[group["wires"][0]]["labels"]
-                else:
-                    semantic_terminals[group["terminals"][0]]["points"] = points
-                    semantic_terminals[group["terminals"][0]]["labels"] = wires[group["wires"][0]]["labels"]
-            elif nodes and len(group["wires"]) == len(endpoints) + len(nodes) - 1:
-                _need(len({reference for _, reference in endpoints.values()}) == len(endpoints), "Several pins share one branch")
-                endpoint_refs = {reference for _, reference in endpoints.values()}
-                paths, links = {}, []
-                for key, (point, reference) in endpoints.items():
-                    attached = [node for node in nodes if reference in node["wires"]]
-                    _need(len(attached) == 1, "A pin branch must meet exactly one junction")
-                    paths[key] = orient(wires[reference]["points"], point, attached[0]["position"])
-                for reference in group["wires"]:
-                    if reference in endpoint_refs:
+                    local_connections[0]["labels"] = wire["labels"]
+                elif active_terminals:
+                    semantic_terminals[active_terminals[0]]["points"] = points
+                    semantic_terminals[active_terminals[0]]["labels"] = wire["labels"]
+            else:
+                positions = [junction["position"] for junction in nodes
+                             if ("junction", junction["offset"]) in junction_nodes]
+                position_of = {("junction", junction["offset"]): tuple(junction["position"])
+                               for junction in nodes}
+                _need(len(active_edges) == len(active_endpoints) + len(junction_nodes) - 1,
+                      "Only one wire or an explicit junction tree can be rebuilt without changing the route")
+                paths, labels = {}, {}
+                for node, (endpoint, refs) in active_endpoints.items():
+                    _need(len(refs) == 1, "Several pins share one branch")
+                    wire = wires[refs[0]]
+                    pair = wire_nodes[refs[0]]
+                    other = pair[1] if pair[0] == ("endpoint", node) else pair[0]
+                    _need(other[0] == "junction", "A pin branch must meet exactly one junction")
+                    paths[node] = orient(wire["points"], endpoint[0], position_of[other])
+                    if wire["labels"]:
+                        labels[node] = wire["labels"]
+                links = []
+                for wire in kept:
+                    offset = wire["offset"]
+                    if offset not in active_edges:
                         continue
-                    attached = [node for node in nodes if reference in node["wires"]]
-                    _need(len(attached) == 2, "A junction bridge must meet exactly two nodes")
-                    first, second = [node["position"] for node in attached]
-                    links.append({"first": first, "second": second,
-                                  "points": orient(wires[reference]["points"], first, second),
-                                  "labels": wires[reference]["labels"]})
-                labels = {key: wires[reference]["labels"] for key, (_, reference) in endpoints.items()
-                          if wires[reference]["labels"]}
+                    pair = wire_nodes[offset]
+                    if pair[0][0] == "junction" and pair[1][0] == "junction":
+                        first, second = position_of[pair[0]], position_of[pair[1]]
+                        links.append({"first": first, "second": second,
+                                      "points": orient(wires[offset]["points"], first, second),
+                                      "labels": wires[offset]["labels"]})
                 layout = {"paths": paths, "labels": labels}
-                if len(nodes) == 1:
-                    layout["junction"] = nodes[0]["position"]
+                if len(positions) == 1:
+                    layout["junction"] = positions[0]
                 else:
-                    layout.update(junctions=[node["position"] for node in nodes], links=links)
+                    layout.update(junctions=positions, links=links)
                 if local_connections:
                     local_connections[0]["layout"] = layout
-                else:
-                    semantic_terminals[group["terminals"][0]]["layout"] = layout
-            else:
-                raise UnsupportedFormat("Only one wire or an explicit junction tree can be rebuilt without changing the route")
+                elif active_terminals:
+                    semantic_terminals[active_terminals[0]]["layout"] = layout
             connections.extend(local_connections)
-        except (UnsupportedFormat, struct.error, IndexError) as exc:
+        except (UnsupportedFormat, struct.error, IndexError, KeyError) as exc:
             unsupported.append({"wires": group["wires"], "reason": str(exc)})
+    for index, terminal in enumerate(terminals):
+        semantic_terminals.setdefault(index, {
+            "id": "T" + str(index + 1), "kind": terminal["kind"], "name": terminal["name"],
+            "pin": None, "position": contact_of(terminal), "rotation": terminal["rotation"],
+            "label": terminal["label"]})
     names = {}
     for offset, wire in wires.items():
         for label in wire["labels"]:
@@ -400,6 +542,8 @@ def decode_net_objects(project):
         wire["terminal_indices"] = [index for index, terminal in enumerate(terminals) if terminal["wire"] == offset]
         wire["junction_indices"] = [index for index, junction in enumerate(junctions) if offset in junction["wires"]]
     return {"wires": list(wires.values()), "terminals": terminals, "junctions": junctions,
+            "wire_ends": wire_ends, "annotations": annotations,
+            "pin_labels": pin_labels, "floating_labels": floating_labels,
             "nets": list(nets.values()), "connections": connections,
             "semantic_terminals": [semantic_terminals[index] for index in sorted(semantic_terminals)],
             "unsupported_rebuild": unsupported,

@@ -39,9 +39,9 @@ const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const INSTRUCTIONS = [
   'proteus-bridge 驱动本机 Proteus 8.11（E:\\qrs\\software\\Proteus 8 Professional\\BIN\\PDS.EXE）。',
   '画电路：proteus_library 查器件与真实引脚名 → 写设计 JSON（schema proteus811.design.v1）→ proteus_design_validate 校验 → proteus_build 生成 .pdsprj（自动摆放 + 自动布线）→ proteus_verify 用真实 Proteus 导网表按连通性比对。',
-  '读已有工程：先用 proteus_export_design 离线把 .pdsprj 反解为设计 JSON（器件/网络/端子）；若返回 fallback="image"，说明该工程无法离线解码，必须显式改为图片理解（请用户提供 Proteus 原理图截图），不要猜测连接。',
+  '读已有工程：先用 proteus_export_design 离线把 .pdsprj 反解为设计 JSON（器件/网络/端子）；若返回 fallback="image"，说明该工程无法离线解码，可显式改传 via_proteus=true，让隔离 Proteus 导出原生 SDF 网表并转成仅含连通性的设计 JSON（无坐标/库）；若两者都失败仍返回 fallback="image"，此时必须改为图片理解（请用户提供 Proteus 原理图截图），不要猜测连接。',
   '看工程/仿真：proteus_inspect 看工程（MCU/时钟/固件/固件工程），proteus_run 跑仿真并取日志/网表/截图，按结果决定下一步。',
-  'proteus_run 与 proteus_verify 只在工程副本上操作、独立隐藏桌面运行，不会碰用户桌面与原始工程；proteus_build/export_design/validate/library 完全离线，不启动 Proteus。',
+  'proteus_run、proteus_verify 与 via_proteus=true 的 export_design 只在工程副本上操作、独立隐藏桌面运行，不会碰用户桌面与原始工程；默认的 proteus_build/export_design/validate/library 完全离线，不启动 Proteus。',
 ].join('');
 
 const TOOLS = [
@@ -91,12 +91,13 @@ const TOOLS = [
   },
   {
     name: 'proteus_export_design',
-    description: '离线逆向读取已有 .pdsprj 原理图：转成可构建的 design JSON（schema proteus811.design.v1，parts / nets / terminals）并返回 layout 参考（器件坐标/旋转）。不启动 Proteus、不改工程原文件；仅对可完整解码的工程有效。若返回 ok:false + fallback:"image"，表示无法离线读取，必须显式转向图片理解（请用户截图后直接看图分析）。',
+    description: '逆向读取已有 .pdsprj 原理图，转成可构建的 design JSON（schema proteus811.design.v1，parts / nets / terminals）。默认优先离线解码并返回 layout 参考（器件坐标/旋转），不启动 Proteus、不改工程原文件。若离线不可解码（code=PROJECT_UNREADABLE / fallback=image），可传 via_proteus=true：在隔离隐藏桌面用 Proteus 打开工程副本导出原生 SDF 网表，再转成仅含连通性的设计 JSON（source="sdf-netlist"，layout=null，无坐标与器件库信息，按 warnings 可能需要补 library）。若两者都失败仍返回 fallback="image" 与 fallbackHint（可能附 sdfError），此时必须改走图片理解（请用户提供原理图截图后直接看图分析），不要猜测连接。',
     inputSchema: {
       type: 'object',
       properties: {
         project: { type: 'string', description: '已有工程路径 (.pdsprj)' },
         out: { type: 'string', description: '可选：把反解出的设计 JSON 写入该路径（默认只在返回值里返回）' },
+        via_proteus: { type: 'boolean', description: '可选，默认 false：仅当离线不可解码时，改用隔离 Proteus 实例导出 SDF 网表并转为仅连通性设计（无坐标/库）；两者都失败仍返回 fallback="image"', default: false },
       },
       required: ['project'],
     },
@@ -240,6 +241,7 @@ export async function callTool(name, args = {}) {
     return exportSchematicDesign({
       project: args.project,
       out: args.out || undefined,
+      viaProteus: Boolean(args.via_proteus),
     });
   }
   if (name === 'proteus_verify') {
@@ -331,7 +333,7 @@ export async function handleMessage(msg) {
       };
     } catch (err) {
       const extra = {};
-      for (const key of ['code', 'fallback', 'fallbackHint']) {
+      for (const key of ['code', 'fallback', 'fallbackHint', 'sdfError']) {
         if (err?.[key]) extra[key] = err[key];
       }
       const text = Object.keys(extra).length

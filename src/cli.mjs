@@ -41,10 +41,13 @@ function printHelp() {
       自动摆放器件（按真实符号外框）、A* 自动布线（导线/干线/标签），字节级写入真实 .pdsprj。
       不启动 Proteus、不修改安装目录；输出包含逐网络报告（策略/长度/原因）。
 
-  node src/cli.mjs export-design <project.pdsprj> [-o design.json] [--json]
-      离线逆向读取原理图：把可完整解码的 .pdsprj 转成设计 JSON（parts / nets / terminals），
-      不启动 Proteus、不改工程文件。读不出来时返回 code=PROJECT_UNREADABLE、fallback=image
-      与 fallbackHint（提示改用原理图截图/图片理解）。
+  node src/cli.mjs export-design <project.pdsprj> [-o design.json] [--via-proteus] [--workdir <dir>] [--exe <PDS.EXE>] [--json]
+      逆向读取原理图：默认离线把可完整解码的 .pdsprj 转成设计 JSON（parts / nets / terminals / layout），
+      不启动 Proteus、不改工程文件。离线读不出来时返回 code=PROJECT_UNREADABLE、fallback=image 与
+      fallbackHint（提示改用原理图截图/图片理解）。
+      加 --via-proteus 时，仅在离线不可解码后改用隔离隐藏桌面的 Proteus 打开工程副本导出原生 SDF 网表，
+      转成仅含连通性的设计 JSON（无坐标 layout=null、无器件库信息，需要时按 warning 补 library）；
+      若 SDF 后备也失败，仍返回 fallback=image 与同一 fallbackHint（另带 sdfError 说明后备失败原因）。
 
   node src/cli.mjs verify <out.pdsprj> --design <design.json> [--template <in.pdsprj>] [--workdir <dir>] [--exe <PDS.EXE>] [--json]
       用真实 Proteus 校验生成工程：隔离实例打开副本并导出原生 SDF 网表，
@@ -121,6 +124,7 @@ function main() {
       out: { type: 'string', short: 'o' },
       template: { type: 'string' },
       'no-label-fallback': { type: 'boolean', default: false },
+      'via-proteus': { type: 'boolean', default: false },
       title: { type: 'string' },
       design: { type: 'string' },
       library: { type: 'string' },
@@ -294,12 +298,23 @@ function main() {
   if (command === 'export-design') {
     const projectPath = positionals[0] || values.project;
     if (!projectPath) throw new Error('export-design 需要提供工程文件路径（.pdsprj）');
-    const r = exportSchematicDesign({ project: projectPath, out: values.out ? String(values.out) : undefined });
+    const r = exportSchematicDesign({
+      project: projectPath,
+      out: values.out ? String(values.out) : undefined,
+      viaProteus: Boolean(values['via-proteus']),
+      exe: values.exe,
+      workdir: values.workdir,
+    });
     output(asJson, r, (res) => {
       const s = res.stats || {};
       const lines = [];
-      lines.push(`[export-design] ${res.project} -> design JSON`);
-      lines.push(`  器件 ${s.parts} | 网络 ${s.nets} | 端子 ${s.terminals} | 引脚 ${s.pins} | 未连接引脚 ${s.unconnected_pins}`);
+      if (res.source === 'sdf-netlist') {
+        lines.push(`[export-design:sdf] ${res.project} -> design JSON（来源：隔离 Proteus 导出的 SDF 网表，仅连通性、无坐标）`);
+        lines.push(`  器件 ${s.parts} | 网络 ${s.nets} | 端子 ${s.terminals} | 引脚 ${s.pins} | 未连接引脚 ${s.unconnected_pins} | 跳过网络 ${s.skipped_nets ?? 0}`);
+      } else {
+        lines.push(`[export-design] ${res.project} -> design JSON${res.source === 'project' ? '（离线解码）' : ''}`);
+        lines.push(`  器件 ${s.parts} | 网络 ${s.nets} | 端子 ${s.terminals} | 引脚 ${s.pins} | 未连接引脚 ${s.unconnected_pins}`);
+      }
       if (res.output) lines.push(`  输出: ${res.output}`);
       for (const w of res.warnings || []) lines.push(`  ! ${w}`);
       console.log(lines.join('\n'));
@@ -393,7 +408,7 @@ try {
   main();
 } catch (err) {
   const payload = { ok: false, error: err.message };
-  for (const key of ['code', 'fallback', 'fallbackHint']) {
+  for (const key of ['code', 'fallback', 'fallbackHint', 'sdfError']) {
     if (err?.[key]) payload[key] = err[key];
   }
   console.error(JSON.stringify(payload));

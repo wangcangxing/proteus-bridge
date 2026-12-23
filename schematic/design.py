@@ -66,7 +66,8 @@ STYLES = ("auto", "wire", "trunk", "label", "none")
 #: Accepted terminal kinds, mirroring the native terminal records.
 TERMINAL_KINDS = ("label", "power", "ground", "input", "output", "bidir")
 
-_REF = re.compile(r"^[A-Z][A-Z0-9_]*[0-9][A-Z0-9_]*$")
+#: A sectioned part appends its section letter: ``U25:A`` .. ``U25:D``.
+_REF = re.compile(r"^[A-Z][A-Z0-9_]*[0-9][A-Z0-9_]*(?::[A-Z0-9]+)?$")
 
 
 class DesignError(ValueError):

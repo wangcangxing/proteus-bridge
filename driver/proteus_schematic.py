@@ -100,6 +100,28 @@ IMAGE_FALLBACK_HINT = (
 )
 
 
+RESERVED_POWER_NAMES = ("GND", "VCC", "VDD", "VSS", "VEE")
+
+
+def _reserved_power_info(name):
+    """Map a reserved power label (e.g. GND, VCC, VCC/VDD) to a terminal kind/name.
+
+    Proteus' Netlist Compiler corrupts its output when a plain label/wire net
+    carries a reserved power name. Reverse-exported sheets therefore turn such
+    label groups into real power/ground terminals per pin, mirroring the SDF
+    converter's rule. Returns ``None`` for ordinary net names.
+    """
+    tokens = [part.strip().upper() for part in str(name or "").split("/") if part.strip()]
+    if not tokens or any(token not in RESERVED_POWER_NAMES for token in tokens):
+        return None
+    if "GND" in tokens:
+        return ("ground", "GND")
+    for preferred in ("VCC", "VDD", "VSS", "VEE"):
+        if preferred in tokens:
+            return ("power", preferred)
+    return ("power", tokens[0])
+
+
 def _decode_rotation(raw):
     """Decode the native instance rotation word into (degrees, mirror_x, mirror_y)."""
     value = int(raw or 0)
@@ -111,13 +133,30 @@ def _decode_rotation(raw):
     return (low // 10) % 360, bool(value & 0x10000), bool(value & 0x20000)
 
 
-def _ambiguous_device_libraries(devices):
+def _embedded_device_bodies(project):
+    """Return ``{device_name: definition_body}`` embedded in the project's ROOT.DSN."""
+    try:
+        import zipfile
+        import device_library
+
+        with zipfile.ZipFile(project) as archive:
+            dsn = archive.read("ROOT.DSN")
+        groups = device_library.definition_groups(dsn)
+        return {name: item.get("body") for name, item in groups.get("devices", {}).items()}
+    except Exception:  # noqa: BLE001 - best effort
+        return {}
+
+
+def _ambiguous_device_libraries(devices, project=None):
     """Return ``{device: library}`` for device names shipped by several LIBs.
 
     The design format needs an explicit ``library`` only when a device name is
-    ambiguous (e.g. RES/CAP exist in DEVICE and DEVIEEE). Resolution is
-    best-effort: when no local Proteus catalogue is available the design is
-    still exported without the selector.
+    ambiguous (e.g. RES/CAP exist in DEVICE and DEVIEEE). When the source
+    project embeds its own device definition, prefer the catalogue whose
+    definition matches it byte for byte (e.g. DIODE's generic DEVICE entry has
+    no model parameters, while the sheet's DIODE matches DISPLAY's); otherwise
+    fall back to the canonical catalogue. Best-effort: without a local Proteus
+    catalogue the design is exported without selectors.
     """
     try:
         import device_library
@@ -133,13 +172,28 @@ def _ambiguous_device_libraries(devices):
             by_name.setdefault(str(entry.get("name", "")).casefold(), set()).add(str(entry.get("library", "")))
         canonical = ("DEVICE", "DIGITAL", "ANALOG", "DISPLAY", "MEMORY",
                      "MCS8051", "MICRO", "PLD", "TTL", "CMOS")
+        embedded = _embedded_device_bodies(project) if project else {}
         resolved = {}
         for device in devices:
             libraries = sorted(by_name.get(str(device).casefold(), ()))
             if len(libraries) <= 1:
                 continue
             preferred = [name for name in libraries if name.upper() in canonical]
-            resolved[device] = preferred[0] if preferred else libraries[0]
+            chosen = None
+            target = embedded.get(device)
+            if target:
+                ordered = preferred + [name for name in libraries if name not in preferred]
+                for library_name in ordered:
+                    try:
+                        _, body = catalogue.definition(device, library_name)
+                    except Exception:  # noqa: BLE001 - try the next candidate
+                        continue
+                    if body == target:
+                        chosen = library_name
+                        break
+            if chosen is None:
+                chosen = preferred[0] if preferred else libraries[0]
+            resolved[device] = chosen
         return resolved
     except Exception:  # noqa: BLE001 - export stays usable without a Proteus install
         return {}
@@ -156,7 +210,7 @@ def _export_design_data(circuit, project):
 
     parts = []
     layout_parts = []
-    libraries = _ambiguous_device_libraries([str(item.get("device") or "") for item in parts_raw])
+    libraries = _ambiguous_device_libraries([str(item.get("device") or "") for item in parts_raw], project)
     for item in parts_raw:
         ref = str(item.get("ref") or "")
         device = str(item.get("device") or "")
@@ -213,6 +267,20 @@ def _export_design_data(circuit, project):
         pin_key = (pin[0], pin[1])
         label_by_pin.setdefault(pin_key, []).append(name)
         label_terminals.append((pin_key, name))
+    # Net-name wire labels stored on dangling/one-pin wire stubs behave like
+    # native label terminals: Proteus joins equal texts across the sheet.
+    getter = getattr(circuit, "pin_labels", None)
+    if callable(getter):
+        for pin_key, names in (getter() or {}).items():
+            if not (isinstance(pin_key, (tuple, list)) and len(pin_key) == 2):
+                continue
+            for name in names or []:
+                if not name:
+                    continue
+                bucket = label_by_pin.setdefault((pin_key[0], pin_key[1]), [])
+                if name not in bucket:
+                    bucket.append(name)
+                label_terminals.append(((pin_key[0], pin_key[1]), name))
 
     def _is_pure_terminal_group(pin_keys):
         if not pin_keys or any(pin not in terminal_pins for pin in pin_keys):
@@ -226,6 +294,10 @@ def _export_design_data(circuit, project):
     unconnected = 0
     physical_nets = 0
     synthetic = 0
+    # Synthetic names must not collide with any label name that Proteus will
+    # join by text, even before that net has been emitted.
+    used_names = {name for names in label_by_pin.values() for name in names}
+    used_names.update(term["name"] for term in terminals)
     for group in groups:
         pin_keys = sorted((ref, pin) for ref, pin in group)
         if len(pin_keys) < 2:
@@ -240,6 +312,22 @@ def _export_design_data(circuit, project):
         label_names = sorted({name for pin in pin_keys for name in label_by_pin.get(pin, [])})
         if len(label_names) == 1:
             name = label_names[0]
+            power = _reserved_power_info(name)
+            if power is not None:
+                kind, power_name = power
+                for pin in pin_keys:
+                    if name in label_by_pin.get(pin, []):
+                        consumed_labels.add((pin, name))
+                    key = (kind, power_name, pin)
+                    if key in seen_terminals:
+                        continue
+                    seen_terminals.add(key)
+                    terminals.append({
+                        "kind": kind,
+                        "name": power_name,
+                        "pin": f"{pin[0]}.{pin[1]}",
+                    })
+                continue
             style = "label"
             for pin in pin_keys:
                 if name in label_by_pin.get(pin, []):
@@ -249,11 +337,11 @@ def _export_design_data(circuit, project):
                 warnings.append(
                     f"网络内存在多个标签 {label_names}，改用自动布线网络（原名只能保留一个）")
             synthetic += 1
-            existing_names = {net["name"] for net in nets}
             name = f"N{synthetic}"
-            while name in existing_names:
+            while name in used_names:
                 synthetic += 1
                 name = f"N{synthetic}"
+            used_names.add(name)
             style = "auto"
         nets.append({
             "name": name,

@@ -66,6 +66,16 @@ PROPERTY_TERMINATORS = (0, 4)
 TABLE_SEARCH = 320
 
 
+def _valid_auxiliary(value):
+    """True for the observed entity auxiliary words: -1, 0, or a section ordinal."""
+    return value == 0xFFFFFFFF or value <= 0xFF
+
+
+def _base_reference(reference):
+    """The part reference without a multi-section suffix (U25:A -> U25)."""
+    return reference.split(":", 1)[0]
+
+
 def _walk_entities(data, table, header, allow_empty=False):
     """Walk ``count`` entity records starting at ``table``.
 
@@ -105,16 +115,26 @@ def _walk_entities(data, table, header, allow_empty=False):
             name, _, position = _lp(data, position)
             number, _, position = _lp(data, position)
             pins.append((name, number))
-        _need(position + 12 <= len(data), "Truncated CDB entity tail")
-        zero, property_index, auxiliary = struct.unpack_from("<3I", data, position)
-        position += 12
-        _need(zero == 0, "Unsupported CDB entity tail")
+        # The tail opens with a length-prefixed opaque blob (empty in older
+        # containers), then the owning property index and an auxiliary word.
+        # Some devices carry a non-empty blob (pin/simulation data of a model
+        # device); it is preserved verbatim.
+        _need(position + 4 <= len(data), "Truncated CDB entity tail")
+        blob_length = struct.unpack_from("<I", data, position)[0]
+        position += 4
+        _need(blob_length <= 65535 and position + blob_length + 8 <= len(data),
+              "Unsupported CDB entity tail")
+        blob = bytes(data[position:position + blob_length])
+        position += blob_length
+        property_index, auxiliary = struct.unpack_from("<2I", data, position)
+        position += 8
         # Native ADI property edits change this auxiliary tail word from -1 to
-        # 0 on the edited entity. Both exact forms have passed native roundtrips.
-        _need(auxiliary in (0xFFFFFFFF, 0), "Unsupported CDB entity auxiliary word")
+        # 0 on the edited entity. Multi-section parts store the section ordinal
+        # (0, 1, 2, ...) here instead.
+        _need(_valid_auxiliary(auxiliary), "Unsupported CDB entity auxiliary word")
         record = {"index": stored_index, "object_id": object_id, "pins": pins,
                   "property_index": property_index, "auxiliary": auxiliary,
-                  "pin_count": pin_count}
+                  "pin_count": pin_count, "blob": blob}
         if reference:
             _need(reference not in records, "Duplicate CDB entity reference")
             records[reference] = record
@@ -208,14 +228,15 @@ def _try_layout(data, table, entity_header):
     # repeats that entity's property index. The indices are sparse in real
     # files, because entities such as pseudo placements take an index without
     # storing a property record, so only uniqueness and ordering are required.
+    # Several entities may share one property index: the sections of a
+    # multi-section part (U25:A .. U25:D) own one property record whose
+    # reference is the base name (U25).
     indexed = {}
     for reference, record in entity_order:
         index = record["property_index"]
         if not index:
             continue
-        if index in indexed:
-            return None
-        indexed[index] = (reference, record)
+        indexed.setdefault(index, []).append((reference, record))
     if not 0 <= property_count <= max(len(entities), 1):
         return None
     # The bridge count is authoritative; a container that stores one record per
@@ -263,8 +284,28 @@ def _try_layout(data, table, entity_header):
                 # exactly the entities that carry a property index.
                 if {record["instance_id"] for record in properties} - set(indexed):
                     continue
-                if total == len(indexed) and property_order != [
-                        indexed[index][0] for index in sorted(indexed)]:
+                expected = {}
+                for index in sorted(indexed):
+                    group = indexed[index]
+                    base = _base_reference(group[0][0])
+                    # Every section of one part must share the base reference,
+                    # and a sectioned part must not also store the bare name.
+                    if any(_base_reference(reference) != base for reference, _ in group):
+                        expected = None
+                        break
+                    if len(group) > 1 and any(reference == base for reference, _ in group):
+                        expected = None
+                        break
+                    # A multi-section group owns the base property record. A
+                    # lone entity may carry its own sectioned name (a rebuilt
+                    # single gate) or share the base record.
+                    expected[index] = {base} if len(group) > 1 else {base, group[0][0]}
+                if expected is None:
+                    continue
+                if total == len(indexed) and [record["instance_id"] for record in properties] != sorted(indexed):
+                    continue
+                if any(record["ref"] not in expected.get(record["instance_id"], ())
+                       for record in properties):
                     continue
                 # Entities without a property index are internal pseudo objects
                 # (``P0000000E``); the schematic never names them, so they are
@@ -456,6 +497,8 @@ class Project:
         layout = detect_layout(cdb)
         self._layout = layout
         self._properties_by_ref = {record["ref"]: record for record in layout["properties"]}
+        self._properties_by_index = {record["instance_id"]: record
+                                     for record in layout["properties"]}
         entities = layout["entities_by_reference"]
         self._instance_base = self._detect_instance_base()
         candidates = []
@@ -465,16 +508,24 @@ class Project:
             try:
                 item = _dsn_component(dsn, match.start())
                 ref, value, device, props = (f["text"] for f in item["fields"])
-                _need(re.fullmatch(r"[A-Z][A-Z0-9_+?\-]*[0-9][A-Z0-9_+?\-]*", ref), "Not a reference")
-                needle = b"".join(bytes([len(s)]) + s.encode("ascii") for s in (ref, value, device))
-                found = cdb.find(needle)
-                _need(found >= 24 and cdb.find(needle, found + 1) < 0, "Ambiguous/missing CDB component")
+                _need(re.fullmatch(
+                    r"[A-Z][A-Z0-9_+?\-]*[0-9][A-Z0-9_+?\-]*(?::[A-Z0-9]+)?", ref),
+                    "Not a reference")
                 record = entities.get(ref)
                 _need(record is not None, "Component has no CDB entity")
-                other = self._properties_by_ref.get(ref)
+                # Sections of a multi-section part (U25:A) own the property
+                # record of their base part through the shared property index.
+                other = self._properties_by_index.get(record["property_index"])
                 _need(other is not None, "Component has no CDB properties")
-                _need((ref, value, device, props) == (other["ref"], other["value"],
+                base = other["ref"]
+                _need(ref == base or ref.startswith(base + ":"), "Component/property reference mismatch")
+                needle = b"".join(bytes([len(s)]) + s.encode("ascii")
+                                  for s in (base, value, device))
+                found = cdb.find(needle)
+                _need(found >= 24 and cdb.find(needle, found + 1) < 0, "Ambiguous/missing CDB component")
+                _need((value, device, props) == (other["value"],
                       other["device"], other["properties_raw"]), "DSN/CDB fields disagree")
+                item["ref"] = ref
                 item["cdb_offset"] = found
                 item["cdb"] = other
                 item["entity"] = record
@@ -483,10 +534,11 @@ class Project:
             except (UnsupportedFormat, struct.error):
                 continue
         if candidates:
-            self._components = {item["cdb"]["ref"]: item for item in candidates}
+            self._components = {item["ref"]: item for item in candidates}
             _need(len(self._components) == len(candidates), "Duplicate component references")
-            counted = set(self._properties_by_ref)
-            _need(counted == set(self._components),
+            counted = {record["instance_id"] for record in layout["properties"]}
+            covered = {item["cdb"]["instance_id"] for item in candidates}
+            _need(counted == covered,
                   "Not every CDB component has a supported DSN record")
         else:
             # A project with no instances is still a valid template.
@@ -640,7 +692,8 @@ class Project:
                          "reference": reference,
                          "pins": list(record["pins"]),
                          "property_index": record["property_index"],
-                         "auxiliary": record["auxiliary"]}
+                         "auxiliary": record["auxiliary"],
+                         "blob": record.get("blob", b"")}
                         for reference, record in layout["entity_order"]]
         if properties is None:
             properties = [{"instance_id": record["instance_id"],
@@ -672,6 +725,8 @@ class Project:
               "Rebuilt CDB no longer decodes to its detected layout")
         self._layout = layout
         self._properties_by_ref = {record["ref"]: record for record in layout["properties"]}
+        self._properties_by_index = {record["instance_id"]: record
+                                     for record in layout["properties"]}
         if self._components:
             self._parse()
 
@@ -703,8 +758,11 @@ def emit_cdb(header, layout, entities, properties):
         index = entity["index"]
         object_id = entity.get("object_id", index)
         auxiliary = entity.get("auxiliary", 0xFFFFFFFF)
+        blob = entity.get("blob", b"")
         _need(kind == 2 and 0 < index < 0x7FFFFFFF, "Invalid CDB entity header")
-        _need(auxiliary in (0xFFFFFFFF, 0), "Unknown entity auxiliary word")
+        _need(_valid_auxiliary(auxiliary), "Unknown entity auxiliary word")
+        _need(isinstance(blob, (bytes, bytearray)) and len(blob) <= 65535,
+              "Invalid CDB entity blob")
         header_words = [index, kind, object_id] if layout["entity_header"] == 3 \
             else [index, kind, 0, object_id]
         entity_bytes += struct.pack(f"<{len(header_words)}I", *header_words)
@@ -714,7 +772,8 @@ def emit_cdb(header, layout, entities, properties):
         entity_bytes += struct.pack("<I", len(pins))
         for name, number in pins:
             entity_bytes += _short(name) + _short(number)
-        entity_bytes += struct.pack("<3I", 0, entity.get("property_index", 0), auxiliary)
+        entity_bytes += struct.pack("<I", len(blob)) + bytes(blob)
+        entity_bytes += struct.pack("<2I", entity.get("property_index", 0), auxiliary)
     bridge = struct.pack("<4I", *BRIDGE_PREFIX, len(properties))
     template_rest = None
     for record in properties:

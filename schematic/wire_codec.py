@@ -16,10 +16,15 @@ def wire_record(points, labels=()):
     _need(2 <= len(points) <= 1000, "A wire needs 2..1000 points")
     _need(all(len(p) == 2 and all(type(v) is int and -2**31 <= v < 2**31 for v in p) for p in points),
           "Coordinates must be signed 32-bit integers")
-    _need(all(a != b and (a[0] == b[0] or a[1] == b[1]) for a, b in zip(points, points[1:])),
+    # Proteus stores a zero-length wire record when two pin tips coincide (or a
+    # pin sits directly on a junction). Preserve that form instead of rejecting it.
+    degenerate = len(points) == 2 and tuple(points[0]) == tuple(points[1])
+    _need(degenerate or all(a != b and (a[0] == b[0] or a[1] == b[1])
+                            for a, b in zip(points, points[1:])),
           "Use nonzero orthogonal wire segments")
-    _need(len({tuple(point) for point in points}) == len(points), "Repeated wire vertex or closed loop")
-    _need(all((b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) >= 0
+    _need(degenerate or len({tuple(point) for point in points}) == len(points),
+          "Repeated wire vertex or closed loop")
+    _need(degenerate or all((b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) >= 0
               for a, b, c in zip(points, points[1:], points[2:])), "Wire folds back along itself")
     if labels:
         from net_objects import label_record
